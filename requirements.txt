@@ -1,0 +1,26 @@
+# Core
+numpy
+pandas
+pyarrow
+
+# Big Data
+pyspark
+
+# Analytics
+scipy
+duckdb
+
+# Database
+psycopg[binary]
+
+# Application
+streamlit
+plotly
+
+# Testing
+pytest
+pytest-cov
+
+# Utilities
+python-dotenv
+tqdm
