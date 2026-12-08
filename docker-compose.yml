@@ -1,0 +1,23 @@
+
+services:
+  bronze:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: stock-portfolio-bronze
+
+    working_dir: /app
+
+    volumes:
+      - .:/app
+
+    environment:
+      PYTHONPATH: /app
+      PYSPARK_PYTHON: python3
+      PYSPARK_DRIVER_PYTHON: python3
+
+    command: python -m src.bronze.bronze_ingestion
+
+    mem_limit: 3g
+    cpus: 4
