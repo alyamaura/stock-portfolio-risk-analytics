@@ -1,4 +1,3 @@
-
 """
 Central configuration for Stock Portfolio Risk Analytics.
 
@@ -21,6 +20,7 @@ LANDING_DIR = DATA_DIR / "landing"
 BRONZE_DIR = DATA_DIR / "bronze"
 SILVER_DIR = DATA_DIR / "silver"
 GOLD_DIR = DATA_DIR / "gold"
+CHECKPOINT_DIR = DATA_DIR / "checkpoints"
 
 REFERENCE_DIR = DATA_DIR / "reference"
 YAHOO_DATA_DIR = REFERENCE_DIR / "yahoo_finance"
@@ -107,7 +107,7 @@ STREAMING_CONFIG = {
     "watermark_minutes": 10,
     "max_files_per_trigger": 1,
 
-    "checkpoint_dir": str(DATA_DIR / "checkpoints"),
+    "checkpoint_dir": str(CHECKPOINT_DIR),
 }
 
 
@@ -117,7 +117,7 @@ STREAMING_CONFIG = {
 
 SPARK_CONFIG = {
     "app_name": "StockPortfolioRiskAnalytics",
-    "master": "local[*]",
+    "master": "local[2]",
 
     "shuffle_partitions": 8,
     "default_parallelism": 8,
@@ -159,6 +159,7 @@ def create_project_directories():
         BRONZE_DIR,
         SILVER_DIR,
         GOLD_DIR,
+        CHECKPOINT_DIR,
         REFERENCE_DIR,
         YAHOO_DATA_DIR,
         OUTPUT_DIR,

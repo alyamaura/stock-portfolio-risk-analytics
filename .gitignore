@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Generated datasets and pipeline outputs
+data/landing/generated/
+data/bronze/
+data/silver/
+
+# Logs and outputs
+logs/
+output/
+
+# Environment
+.env
+.venv/
+venv/

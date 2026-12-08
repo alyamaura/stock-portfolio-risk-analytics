@@ -4,7 +4,7 @@ pandas
 pyarrow
 
 # Big Data
-pyspark
+pyspark==4.2.0
 
 # Analytics
 scipy
