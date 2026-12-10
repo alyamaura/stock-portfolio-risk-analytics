@@ -4,20 +4,46 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-
     container_name: stock-portfolio-bronze
-
     working_dir: /app
-
     volumes:
       - .:/app
-
     environment:
       PYTHONPATH: /app
       PYSPARK_PYTHON: python3
       PYSPARK_DRIVER_PYTHON: python3
-
     command: python -m src.bronze.bronze_ingestion
+    mem_limit: 3g
+    cpus: 4
 
+  silver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stock-portfolio-silver
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      PYTHONPATH: /app
+      PYSPARK_PYTHON: python3
+      PYSPARK_DRIVER_PYTHON: python3
+    command: python -m src.silver.silver_transformation
+    mem_limit: 3g
+    cpus: 4
+
+  gold:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stock-portfolio-gold
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      PYTHONPATH: /app
+      PYSPARK_PYTHON: python3
+      PYSPARK_DRIVER_PYTHON: python3
+    command: python -m src.gold.gold_transformation
     mem_limit: 3g
     cpus: 4
