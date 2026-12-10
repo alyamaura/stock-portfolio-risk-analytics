@@ -1,0 +1,26 @@
+{
+    "engine": "pyspark_native",
+    "computed_at": "2026-12-10T16:25:42.992885",
+    "tables": {
+        "gold_portfolio_summary": {
+            "rows": 20000,
+            "path": "/app/data/gold/gold_portfolio_summary"
+        },
+        "gold_emiten_metrics": {
+            "rows": 120,
+            "path": "/app/data/gold/gold_emiten_metrics"
+        },
+        "gold_correlation_matrix": {
+            "rows": 14400,
+            "path": "/app/data/gold/gold_correlation_matrix"
+        },
+        "gold_rollup_wilayah": {
+            "rows": 159,
+            "path": "/app/data/gold/gold_rollup_wilayah"
+        },
+        "gold_sector_allocation": {
+            "rows": 11,
+            "path": "/app/data/gold/gold_sector_allocation"
+        }
+    }
+}
