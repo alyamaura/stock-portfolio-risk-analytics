@@ -15,3 +15,15 @@ output/
 .env
 .venv/
 venv/
+
+# Spark / Gold generated outputs
+# Gold output and staging
+data/gold/
+
+# Execution logs
+gold_error.log
+gold_run.log
+
+# Python cache
+__pycache__/
+*.py[cod]
