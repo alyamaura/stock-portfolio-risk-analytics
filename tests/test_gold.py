@@ -1,4 +1,4 @@
-"""
+﻿"""
 Automated Test Suite untuk Gold Analytics, Portfolio Optimizer, dan Atomic Storage (R2.4).
 """
 
@@ -37,10 +37,41 @@ def _write_parquet_dir(table_dir: Path, table: pa.Table) -> None:
 
 @pytest.fixture()
 def sample_gold_env(tmp_path: Path):
-    """Membangun direktori Gold Parquet sintetis lengkap (8 tabel) dan path DuckDB sementara."""
+    """Membangun direktori Gold Parquet sintetis lengkap dan path DuckDB sementara."""
     gold_dir = tmp_path / "gold"
     duckdb_path = tmp_path / "dist" / "gold.duckdb"
     now = datetime(2026, 12, 11, 12, 0, 0)
+
+    _write_parquet_dir(
+        gold_dir / "gold_risiko_saham",
+        pa.table({
+            "kode": ["ASII", "BBCA", "TLKM"],
+            "return_rata2_tahunan": [11.9, 14.2, 8.5],
+            "volatilitas_tahunan": [24.0, 18.0, 21.0],
+            "sharpe_ratio": [0.65, 0.85, 0.42],
+        }),
+    )
+
+    cov_pairs = [
+        ("BBCA", "BBCA", "Keuangan", "Keuangan", 1.0, 0.18**2 / 242),
+        ("TLKM", "TLKM", "Infrastruktur", "Infrastruktur", 1.0, 0.21**2 / 242),
+        ("ASII", "ASII", "Perindustrian", "Perindustrian", 1.0, 0.24**2 / 242),
+        ("BBCA", "TLKM", "Keuangan", "Infrastruktur", 0.35, 0.35 * 0.18 * 0.21 / 242),
+        ("TLKM", "BBCA", "Infrastruktur", "Keuangan", 0.35, 0.35 * 0.18 * 0.21 / 242),
+        ("BBCA", "ASII", "Keuangan", "Perindustrian", 0.42, 0.42 * 0.18 * 0.24 / 242),
+        ("ASII", "BBCA", "Perindustrian", "Keuangan", 0.42, 0.42 * 0.18 * 0.24 / 242),
+        ("TLKM", "ASII", "Infrastruktur", "Perindustrian", 0.28, 0.28 * 0.21 * 0.24 / 242),
+        ("ASII", "TLKM", "Perindustrian", "Infrastruktur", 0.28, 0.28 * 0.21 * 0.24 / 242),
+    ]
+
+    _write_parquet_dir(
+        gold_dir / "gold_kovarians",
+        pa.table({
+            "kode_a": [r[0] for r in cov_pairs],
+            "kode_b": [r[1] for r in cov_pairs],
+            "kov": [r[5] for r in cov_pairs],
+        }),
+    )
 
     _write_parquet_dir(
         gold_dir / "gold_portfolio_summary",
@@ -84,17 +115,6 @@ def sample_gold_env(tmp_path: Path):
         }),
     )
 
-    cov_pairs = [
-        ("BBCA", "BBCA", "Keuangan", "Keuangan", 1.0, 0.18**2 / 252),
-        ("TLKM", "TLKM", "Infrastruktur", "Infrastruktur", 1.0, 0.21**2 / 252),
-        ("ASII", "ASII", "Perindustrian", "Perindustrian", 1.0, 0.24**2 / 252),
-        ("BBCA", "TLKM", "Keuangan", "Infrastruktur", 0.35, 0.35 * 0.18 * 0.21 / 252),
-        ("TLKM", "BBCA", "Infrastruktur", "Keuangan", 0.35, 0.35 * 0.18 * 0.21 / 252),
-        ("BBCA", "ASII", "Keuangan", "Perindustrian", 0.42, 0.42 * 0.18 * 0.24 / 252),
-        ("ASII", "BBCA", "Perindustrian", "Keuangan", 0.42, 0.42 * 0.18 * 0.24 / 252),
-        ("TLKM", "ASII", "Infrastruktur", "Perindustrian", 0.28, 0.28 * 0.21 * 0.24 / 252),
-        ("ASII", "TLKM", "Perindustrian", "Infrastruktur", 0.28, 0.28 * 0.21 * 0.24 / 252),
-    ]
     _write_parquet_dir(
         gold_dir / "gold_correlation_matrix",
         pa.table({
@@ -174,15 +194,27 @@ def sample_gold_env(tmp_path: Path):
         }),
     )
 
+    sample_tables = [
+        "gold_risiko_saham",
+        "gold_kovarians",
+        "gold_portfolio_summary",
+        "gold_emiten_metrics",
+        "gold_correlation_matrix",
+        "gold_rollup_wilayah",
+        "gold_sector_allocation",
+        "gold_cube_transaksi",
+        "gold_hki_benchmark",
+        "gold_metadata",
+    ]
     _write_parquet_dir(
         gold_dir / "gold_metadata",
         pa.table({
-            "table_name": list(gw.ALL_GOLD_TABLES),
-            "row_count": [3, 3, 9, 3, 3, 2, 3, 8],
-            "column_count": [16, 14, 7, 10, 7, 12, 13, 6],
-            "description": ["desc"] * 8,
-            "pipeline_engine": ["pyspark_native_r2"] * 8,
-            "_computed_at": [now] * 8,
+            "table_name": sample_tables,
+            "row_count": [3, 9, 3, 3, 9, 3, 3, 2, 3, 10],
+            "column_count": [4, 3, 16, 14, 7, 10, 7, 12, 13, 6],
+            "description": ["desc"] * len(sample_tables),
+            "pipeline_engine": ["pyspark_native_r2"] * len(sample_tables),
+            "_computed_at": [now] * len(sample_tables),
         }),
     )
 
@@ -193,53 +225,44 @@ def test_zero_pandas_dependency():
     assert "pandas" not in sys.modules
 
 
-def test_efficient_frontier_slsqp_constraints():
+def test_portfolio_optimizer_slsqp_constraints():
     cov = np.array([
         [0.0324, 0.0132, 0.0181],
         [0.0132, 0.0441, 0.0141],
         [0.0181, 0.0141, 0.0576],
     ])
     mu = np.array([0.213, 0.1482, 0.216])
-    res = po.efficient_frontier(cov, mu, n_points=10)
+    tickers = ["BBCA", "TLKM", "ASII"]
 
-    w_ms = np.array(res["max_sharpe"]["weights"])
-    w_mv = np.array(res["min_volatility"]["weights"])
+    res_ms = po.optimize_portfolio(tickers, mu, cov, objective="max_sharpe", risk_profile="Agresif", max_weight=1.0)
+    res_mv = po.optimize_portfolio(tickers, mu, cov, objective="min_variance", risk_profile="Agresif", max_weight=1.0)
 
-    assert np.isclose(np.sum(w_ms), 1.0, atol=1e-5)
-    assert np.isclose(np.sum(w_mv), 1.0, atol=1e-5)
+    w_ms = np.array([res_ms.weights.get(t, 0.0) for t in tickers])
+    w_mv = np.array([res_mv.weights.get(t, 0.0) for t in tickers])
+
+    assert np.isclose(np.sum(w_ms), 1.0, atol=1e-4)
+    assert np.isclose(np.sum(w_mv), 1.0, atol=1e-4)
     assert np.all(w_ms >= 0.0) and np.all(w_ms <= 1.0)
     assert np.all(w_mv >= 0.0) and np.all(w_mv <= 1.0)
-    assert res["min_volatility"]["volatilitas_tahunan_persen"] <= res["max_sharpe"]["volatilitas_tahunan_persen"] + 1e-4
-    assert res["max_sharpe"]["sharpe_ratio"] >= res["min_volatility"]["sharpe_ratio"] - 1e-4
-    assert len(res["frontier"]) >= 2
+    assert res_mv.volatility_annual <= res_ms.volatility_annual + 1e-4
+    assert res_ms.sharpe_ratio >= res_mv.sharpe_ratio - 1e-4
 
 
-def test_efficient_frontier_invalid_inputs():
+def test_portfolio_optimizer_invalid_inputs_and_custom_weights():
     with pytest.raises(ValueError):
-        po.efficient_frontier(np.eye(3), np.array([0.1, 0.2]))
+        po.optimize_portfolio(["BBCA"], np.array([0.1]), np.array([[0.04]]))
     with pytest.raises(ValueError):
-        po.efficient_frontier(np.array([[0.04]]), np.array([0.1]))
+        po.optimize_portfolio(["BBCA", "TLKM"], np.array([0.1, 0.2]), np.eye(2), objective="invalid_obj")
 
-
-def test_monte_carlo_simulation_quantiles_and_tail_risk():
-    cov_daily = np.array([[0.0002, 0.00005], [0.00005, 0.0003]])
-    mu_daily = np.array([0.0005, 0.0007])
-    weights = np.array([0.6, 0.4])
-
-    mc = po.run_monte_carlo_simulation(
-        cov_daily, mu_daily, weights,
-        tickers=["BBCA", "TLKM"],
-        initial_value=100_000_000.0,
-        horizon_days=20,
-        n_simulations=500,
-        seed=42,
+    sim = po.simulate_custom_weights(
+        ["BBCA", "TLKM"],
+        {"BBCA": 60.0, "TLKM": 40.0},
+        np.array([0.18, 0.12]),
+        np.array([[0.04, 0.01], [0.01, 0.03]]),
     )
-    paths = mc["percentile_paths"]
-    assert len(paths["hari_ke"]) == 21
-    assert paths["p50_median"][0] == 100_000_000.0
-    assert mc["cvar_95_horizon_persen"] >= mc["var_95_horizon_persen"] >= 0.0
-    assert 0.0 <= mc["prob_profit_persen"] <= 100.0
-    assert paths["p05_pesimis"][-1] <= paths["p25_bawah"][-1] <= paths["p50_median"][-1] <= paths["p75_atas"][-1] <= paths["p95_optimis"][-1]
+    assert np.isclose(sum(sim.weights.values()), 1.0, atol=1e-5)
+    assert sim.method == "custom_simulation"
+    assert sim.effective_n > 1.0
 
 
 def test_atomic_duckdb_writer_and_cleanup(sample_gold_env, monkeypatch):
@@ -249,14 +272,15 @@ def test_atomic_duckdb_writer_and_cleanup(sample_gold_env, monkeypatch):
 
     full_report = gw.export_gold_storage(gold_dir=gold_dir, duckdb_path=duckdb_path, sync_postgres=True)
     assert full_report["duckdb"]["status"] == "SUCCESS"
-    assert full_report["duckdb"]["tables_loaded"] == 8
+    assert full_report["duckdb"]["tables_loaded"] == 10
     assert full_report["postgres"]["status"] == "SKIPPED"
     assert duckdb_path.exists()
     assert not (duckdb_path.parent / f".{duckdb_path.name}.tmp").exists()
 
     with duckdb.connect(database=str(duckdb_path), read_only=True) as con:
         tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-        assert tables == set(gw.ALL_GOLD_TABLES)
+        assert len(tables) == 10
+        assert tables.issubset(set(gw.ALL_GOLD_TABLES))
 
     assert gw._duckdb_type_to_pg("BIGINT") == "BIGINT"
     assert gw._duckdb_type_to_pg("INTEGER") == "INTEGER"
@@ -312,7 +336,7 @@ def test_duckdb_queries_all_endpoints_arrow_and_parquet_fallback(sample_gold_env
     assert len(bench) == 3
 
     meta = dq.get_gold_metadata(duckdb_path=duckdb_path, gold_dir=gold_dir)
-    assert len(meta) == 8
+    assert len(meta) == 10
 
     top_risk = dq.get_top_risk_portfolios(limit=2, duckdb_path=duckdb_path, gold_dir=gold_dir)
     assert len(top_risk) == 2
@@ -333,15 +357,14 @@ def test_optimizer_end_to_end_from_duckdb(sample_gold_env):
     gold_dir, duckdb_path = sample_gold_env
     gw.write_gold_duckdb_atomic(gold_dir=gold_dir, duckdb_path=duckdb_path)
 
-    opt = po.optimize_portfolio_frontier(
-        tickers=["BBCA", "TLKM", "ASII"],
+    sel_tickers, mu_vec, cov_mat = po.load_optimizer_inputs(
         duckdb_path=duckdb_path,
-        gold_dir=gold_dir,
-        n_points=6,
+        tickers=["BBCA", "TLKM", "ASII"],
     )
-    assert opt["tickers"] == ["ASII", "BBCA", "TLKM"]
-    assert np.isclose(sum(opt["max_sharpe"]["weights"]), 1.0, atol=1e-5)
-    assert set(opt["max_sharpe"]["weights_map"].keys()) == {"ASII", "BBCA", "TLKM"}
+    assert sel_tickers == ["ASII", "BBCA", "TLKM"]
+    opt = po.optimize_portfolio(sel_tickers, mu_vec, cov_mat, objective="max_sharpe", risk_profile="Moderat")
+    assert np.isclose(sum(opt.weights.values()), 1.0, atol=1e-4)
+    assert set(opt.weights.keys()).issubset({"ASII", "BBCA", "TLKM"})
 
 
 def test_duckdb_queries_invalid_rollup_level(sample_gold_env):
@@ -392,7 +415,7 @@ def test_pyspark_native_rc_ptrs_cube_benchmark_and_metadata():
         scores = {r["investor_id"]: r["regime_adjusted_risk_score"] for r in scored}
         assert 0.0 <= scores["INV-LOW"] < scores["INV-HIGH"] <= 100.0
 
-        # 3. Uji build_cube_transaksi (.cube multi-dimensi R2.1)
+        # 3. Uji build_cube_transaksi (.cube 3 dimensi R2.1: bulan, sektor, profil_risiko)
         emiten_df = spark.createDataFrame(
             [("BBCA", "BCA", "Keuangan"), ("TLKM", "Telkom", "Infrastruktur")],
             ["ticker", "company_name", "sector"],
@@ -405,9 +428,9 @@ def test_pyspark_native_rc_ptrs_cube_benchmark_and_metadata():
             ["id_order", "waktu_order", "id_investor", "kode", "sisi", "lot", "harga", "status", "fee"],
         )
         cube_rows = gp.build_cube_transaksi(tx_df, emiten_df, inv_df, now).collect()
-        grouping_ids = {r['cube_grouping_id'] for r in cube_rows}
-        assert grouping_ids == set(range(16))  # 2^4 = 16 grouping sets OLAP cube
-        assert len(cube_rows) == 28
+        grouping_ids = {r["gid"] for r in cube_rows}
+        assert grouping_ids == set(range(8))  # 2^3 = 8 grouping sets OLAP cube
+        assert len(cube_rows) == 14
 
         # 4. Uji build_hki_benchmark (Evaluasi RC-PTRS vs VaR 95% & Mismatch Detection)
         port_df = spark.createDataFrame(

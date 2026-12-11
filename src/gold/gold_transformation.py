@@ -1,38 +1,51 @@
-"""
-Gold Layer Transformation - Stock Portfolio Risk Analytics
-Native PySpark implementation for Developer 1.
-No Pandas / NumPy / toPandas() is used in this pipeline.
+﻿"""
+Gold Layer Transformation - Stock Portfolio Risk Analytics (R2 Compliant)
+100% Native PySpark implementation: No Pandas / NumPy / toPandas() is used.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 from datetime import datetime
+from pathlib import Path
+
+if os.name == "nt":
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
 
 from pyspark import StorageLevel
-
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from config.config import DATA_DIR, SPARK_CONFIG
-from src.analytics.gold_pipeline import run_supplementary_gold_analytics
-from src.storage.gold_writer import export_gold_storage
-from src.analytics.gold_pipeline import run_supplementary_gold_analytics
+from src.analytics.gold_pipeline import (
+    ensure_pulau_spark,
+    run_supplementary_gold_analytics,
+)
 from src.storage.gold_writer import export_gold_storage
 
 SILVER_DIR = DATA_DIR / "silver"
 GOLD_DIR = DATA_DIR / "gold"
 
-TRADING_DAYS_PER_YEAR = 252
+TRADING_DAYS_PER_YEAR = 242
 RISK_FREE_RATE_ANNUAL = 0.06
 LOT_SIZE = 100
 PERCENTILE_ACCURACY = 10000
 
-GOLD_TABLES = (
-    "gold_portfolio_summary",
+CORE_GOLD_TABLES = (
+    "gold_kinerja_saham",
+    "gold_risiko_saham",
+    "gold_kovarians",
     "gold_emiten_metrics",
     "gold_correlation_matrix",
+    "gold_portfolio_summary",
     "gold_rollup_wilayah",
     "gold_sector_allocation",
 )
@@ -55,13 +68,27 @@ def round_columns(df, specs: dict[str, int]):
 
 
 def build_returns(harga, indeks):
-    """Daily discrete return untuk emiten dan benchmark IHSG."""
+    """Daily discrete return, OHLCV, MA20/MA50, rolling volatility, and stock drawdown."""
     require_columns(harga, "silver_harga_harian", ["ticker", "date", "close"])
     require_columns(indeks, "silver_indeks_harian", ["index_code", "date", "close_value"])
 
+    harga_prep = harga.select(
+        "ticker",
+        "date",
+        F.col("open").cast("double").alias("open") if "open" in harga.columns else F.col("close").cast("double").alias("open"),
+        F.col("high").cast("double").alias("high") if "high" in harga.columns else F.col("close").cast("double").alias("high"),
+        F.col("low").cast("double").alias("low") if "low" in harga.columns else F.col("close").cast("double").alias("low"),
+        F.col("close").cast("double").alias("close"),
+        F.coalesce(F.col("volume").cast("bigint"), F.lit(0)).alias("volume") if "volume" in harga.columns else F.lit(0).cast("bigint").alias("volume"),
+    )
+
     w_ticker = Window.partitionBy("ticker").orderBy("date")
+    w_20 = w_ticker.rowsBetween(-19, 0)
+    w_50 = w_ticker.rowsBetween(-49, 0)
+    w_running = w_ticker.rowsBetween(Window.unboundedPreceding, Window.currentRow)
+
     stock_returns = (
-        harga.select("ticker", "date", F.col("close").cast("double").alias("close"))
+        harga_prep
         .withColumn("_prev_close", F.lag("close").over(w_ticker))
         .withColumn(
             "daily_return",
@@ -70,7 +97,24 @@ def build_returns(harga, indeks):
                 F.col("close") / F.col("_prev_close") - 1.0,
             ),
         )
-        .drop("_prev_close")
+        .withColumn("ma20", F.avg("close").over(w_20))
+        .withColumn("ma50", F.avg("close").over(w_50))
+        .withColumn(
+            "volatilitas_20d",
+            F.coalesce(F.stddev_samp("daily_return").over(w_20), F.lit(0.0))
+            * F.sqrt(F.lit(TRADING_DAYS_PER_YEAR))
+            * 100.0,
+        )
+        .withColumn("_running_peak", F.max("close").over(w_running))
+        .withColumn(
+            "drawdown",
+            F.when(
+                F.col("_running_peak") > 0,
+                (F.col("close") / F.col("_running_peak") - 1.0) * 100.0,
+            ).otherwise(0.0),
+        )
+        .withColumn("nilai", F.col("close") * F.col("volume").cast("double"))
+        .drop("_prev_close", "_running_peak")
     )
 
     codes = [r["index_code"] for r in indeks.select("index_code").distinct().collect()]
@@ -88,7 +132,11 @@ def build_returns(harga, indeks):
 
     w_index = Window.orderBy("date")
     ihsg_returns = (
-        indeks.select("date", F.col("close_value").cast("double").alias("close_value"))
+        indeks.select(
+            "index_code",
+            "date",
+            F.col("close_value").cast("double").alias("close_value"),
+        )
         .withColumn("_prev_index", F.lag("close_value").over(w_index))
         .withColumn(
             "ihsg_return",
@@ -97,26 +145,27 @@ def build_returns(harga, indeks):
                 F.col("close_value") / F.col("_prev_index") - 1.0,
             ),
         )
-        .select("date", "ihsg_return")
+        .select("index_code", "date", "close_value", "ihsg_return")
     )
     return stock_returns, ihsg_returns
 
 
-def materialize_parquet(df, path, spark, label):
+def materialize_parquet(df, path, spark, label, gold_dir=GOLD_DIR):
     """Cut Spark lineage by writing and rereading a durable Parquet checkpoint."""
-    path = GOLD_DIR / path
-    print(f"[GOLD] Materializing {label} -> {path}", flush=True)
-    df.write.mode("overwrite").parquet(str(path))
-    return spark.read.parquet(str(path))
+    target = Path(gold_dir) / path
+    print(f"[GOLD] Materializing {label} -> {target}", flush=True)
+    df.write.mode("overwrite").parquet(str(target))
+    return spark.read.parquet(str(target))
 
 
-def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
+def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_DIR):
     computed_at = datetime.now()
     computed_col = F.lit(computed_at).cast("timestamp")
+    silver_dir = Path(silver_dir)
+    gold_dir = Path(gold_dir)
 
-    # Read the five existing Silver tables.
     emiten = spark.read.parquet(str(silver_dir / "silver_emiten"))
-    investor = spark.read.parquet(str(silver_dir / "silver_investor"))
+    investor = ensure_pulau_spark(spark.read.parquet(str(silver_dir / "silver_investor")))
     indeks = spark.read.parquet(str(silver_dir / "silver_indeks_harian"))
     harga = spark.read.parquet(str(silver_dir / "silver_harga_harian"))
     transaksi = spark.read.parquet(str(silver_dir / "silver_transaksi"))
@@ -131,10 +180,80 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
         ["id_order", "id_investor", "kode", "sisi", "lot", "harga", "status", "fee"],
     )
 
+    # Indeks keanggotaan saham (LQ45, IDX30, IDX80) berbasis market_cap atau kolom eksplisit
+    w_mcap = Window.orderBy(F.col("_mcap_val").desc(), F.col("ticker").asc())
+    emiten_enriched = (
+        emiten
+        .withColumn(
+            "_mcap_val",
+            F.coalesce(F.col("market_cap").cast("double"), F.lit(0.0))
+            if "market_cap" in emiten.columns
+            else F.lit(0.0),
+        )
+        .withColumn("_mcap_rank", F.row_number().over(w_mcap))
+        .withColumn(
+            "is_idx30",
+            F.col("is_idx30").cast("boolean")
+            if "is_idx30" in emiten.columns
+            else (F.col("_mcap_rank") <= 30),
+        )
+        .withColumn(
+            "is_lq45",
+            F.col("is_lq45").cast("boolean")
+            if "is_lq45" in emiten.columns
+            else (F.col("_mcap_rank") <= 45),
+        )
+        .withColumn(
+            "is_idx80",
+            F.col("is_idx80").cast("boolean")
+            if "is_idx80" in emiten.columns
+            else (F.col("_mcap_rank") <= 80),
+        )
+        .drop("_mcap_val", "_mcap_rank")
+    )
+
     stock_returns, ihsg_returns = build_returns(harga, indeks)
     stock_base = stock_returns.filter(F.col("daily_return").isNotNull())
 
-    # Only FILLED transactions are included.
+    # ------------------------------------------------------------------
+    # 0. Gold Kinerja Saham (OHLCV + MA20 + MA50 + Drawdown Harian + Indeks)
+    # ------------------------------------------------------------------
+    gold_kinerja = (
+        stock_returns
+        .join(
+            emiten_enriched.select("ticker", "company_name", "sector", "is_lq45", "is_idx30", "is_idx80"),
+            "ticker",
+            "left",
+        )
+        .select(
+            F.col("date").alias("tanggal"),
+            F.col("ticker").alias("kode"),
+            "company_name",
+            F.col("sector").alias("sektor"),
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "nilai",
+            F.coalesce(F.col("daily_return") * 100.0, F.lit(0.0)).alias("return_harian"),
+            "ma20",
+            "ma50",
+            "volatilitas_20d",
+            "drawdown",
+            "is_lq45",
+            "is_idx30",
+            "is_idx80",
+            computed_col.alias("_computed_at"),
+        )
+    )
+    gold_kinerja = round_columns(gold_kinerja, {
+        "open": 2, "high": 2, "low": 2, "close": 2, "nilai": 2,
+        "return_harian": 4, "ma20": 2, "ma50": 2, "volatilitas_20d": 4, "drawdown": 4,
+    })
+    gold_kinerja = materialize_parquet(gold_kinerja, "_staging_gold_kinerja", spark, "gold_kinerja_saham", gold_dir)
+
+    # Only FILLED transactions are included for valuation & risk metrics.
     tx = (
         transaksi.filter(F.upper(F.col("status")) == "FILLED")
         .withColumn("sisi", F.upper(F.col("sisi")))
@@ -145,8 +264,13 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     )
 
     # ------------------------------------------------------------------
-    # 1. Gold emiten metrics
+    # 1. Gold Emiten Metrics & Gold Risiko Saham (T=242 + MDD per Saham)
     # ------------------------------------------------------------------
+    stock_mdd = (
+        stock_returns.groupBy("ticker")
+        .agg(F.abs(F.min("drawdown")).alias("max_drawdown"))
+    )
+
     stock_stats = (
         stock_base.groupBy("ticker")
         .agg(
@@ -162,6 +286,10 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
                 F.col("_harga_awal") > 0,
                 (F.col("harga_terakhir") / F.col("_harga_awal") - 1.0) * 100.0,
             ).otherwise(0.0),
+        )
+        .withColumn(
+            "return_rata2_tahunan",
+            F.coalesce(F.col("_mean_daily"), F.lit(0.0)) * TRADING_DAYS_PER_YEAR * 100.0,
         )
         .withColumn("return_1d_persen", F.col("return_1d_persen_raw") * 100.0)
         .withColumn(
@@ -228,39 +356,64 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     )
 
     gold_emiten = (
-        emiten.select("ticker", "company_name", "sector")
+        emiten_enriched.select("ticker", "company_name", "sector", "is_lq45", "is_idx30", "is_idx80")
         .join(
             stock_stats.select(
                 "ticker", "harga_terakhir", "return_1d_persen",
-                "return_total_persen", "volatilitas_tahunan", "sharpe_ratio",
+                "return_total_persen", "return_rata2_tahunan",
+                "volatilitas_tahunan", "sharpe_ratio",
             ),
             "ticker", "left",
         )
         .join(stock_tail, "ticker", "left")
         .join(beta, "ticker", "left")
+        .join(stock_mdd, "ticker", "left")
         .join(tx_emiten, "ticker", "left")
         .fillna({
             "harga_terakhir": 0.0, "return_1d_persen": 0.0,
-            "return_total_persen": 0.0, "volatilitas_tahunan": 0.0,
-            "var_95_harian": 0.0, "cvar_95_harian": 0.0,
-            "sharpe_ratio": 0.0, "beta_ihsg": 1.0,
+            "return_total_persen": 0.0, "return_rata2_tahunan": 0.0,
+            "volatilitas_tahunan": 0.0, "var_95_harian": 0.0,
+            "cvar_95_harian": 0.0, "sharpe_ratio": 0.0,
+            "beta_ihsg": 1.0, "max_drawdown": 0.0,
             "total_lot_diperdagangkan": 0.0, "total_nilai_transaksi": 0.0,
         })
         .withColumn("_computed_at", computed_col)
     )
     gold_emiten = round_columns(gold_emiten, {
         "harga_terakhir": 2, "return_1d_persen": 4,
-        "return_total_persen": 4, "volatilitas_tahunan": 4,
-        "var_95_harian": 4, "cvar_95_harian": 4,
-        "sharpe_ratio": 4, "beta_ihsg": 4,
+        "return_total_persen": 4, "return_rata2_tahunan": 4,
+        "volatilitas_tahunan": 4, "var_95_harian": 4,
+        "cvar_95_harian": 4, "sharpe_ratio": 4,
+        "beta_ihsg": 4, "max_drawdown": 4,
         "total_nilai_transaksi": 2,
     })
+    gold_emiten = materialize_parquet(gold_emiten, "_staging_gold_emiten", spark, "gold_emiten_metrics", gold_dir)
 
-    # Break lineage before downstream portfolio calculations.
-    gold_emiten = materialize_parquet(gold_emiten, "_staging_gold_emiten", spark, "gold_emiten_metrics")
+    # Alias terstruktur sesuai permintaan R3 (`gold_risiko_saham`)
+    gold_risiko_saham = gold_emiten.select(
+        F.col("ticker").alias("kode"),
+        "company_name",
+        F.col("sector").alias("sektor"),
+        "harga_terakhir",
+        "return_1d_persen",
+        "return_total_persen",
+        "return_rata2_tahunan",
+        "volatilitas_tahunan",
+        "var_95_harian",
+        "cvar_95_harian",
+        "sharpe_ratio",
+        "beta_ihsg",
+        "max_drawdown",
+        "total_lot_diperdagangkan",
+        "total_nilai_transaksi",
+        "is_lq45",
+        "is_idx30",
+        "is_idx80",
+        "_computed_at",
+    )
 
     # ------------------------------------------------------------------
-    # 2. Gold correlation matrix (pairwise complete daily observations)
+    # 2. Gold Correlation Matrix & Gold Kovarians (R2.2)
     # ------------------------------------------------------------------
     left = stock_base.select(
         F.col("date").alias("_date"),
@@ -308,10 +461,20 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     gold_corr = round_columns(gold_corr, {
         "korelasi_pearson": 6, "kovarians_harian": 8
     })
-    gold_corr = materialize_parquet(gold_corr, "_staging_gold_correlation", spark, "gold_correlation_matrix")
+    gold_corr = materialize_parquet(gold_corr, "_staging_gold_correlation", spark, "gold_correlation_matrix", gold_dir)
+
+    gold_kovarians = gold_corr.select(
+        F.col("ticker_a").alias("kode_a"),
+        F.col("ticker_b").alias("kode_b"),
+        F.col("sector_a").alias("sektor_a"),
+        F.col("sector_b").alias("sektor_b"),
+        F.col("kovarians_harian").alias("kov"),
+        "korelasi_pearson",
+        "_computed_at",
+    )
 
     # ------------------------------------------------------------------
-    # 3. Portfolio holdings and risk metrics
+    # 3. Portfolio Holdings and Risk Metrics (T=242 + Calendar Complete)
     # ------------------------------------------------------------------
     tx_position = (
         tx.groupBy("id_investor", "kode")
@@ -382,12 +545,8 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
         .select("id_investor", "ticker", "weight")
     )
 
-    
-    # ------------------------------------------------------------------
-    # Portfolio daily returns - resumable, independently committed batches
-    # ------------------------------------------------------------------
     print("[GOLD] Preparing resumable portfolio daily returns...", flush=True)
-    portfolio_daily_root = GOLD_DIR / "_staging_portfolio_daily"
+    portfolio_daily_root = gold_dir / "_staging_portfolio_daily"
     portfolio_daily_root.mkdir(parents=True, exist_ok=True)
 
     weights_cached = weights.persist(StorageLevel.DISK_ONLY)
@@ -407,24 +566,27 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
             final_path = portfolio_daily_root / f"batch_{batch_no:04d}"
             temp_path = portfolio_daily_root / f"_tmp_batch_{batch_no:04d}"
 
-            # A batch is reusable only when its committed directory exists.
             if final_path.exists() and any(final_path.glob("*.parquet")):
-                print(f"[GOLD] Reusing batch {batch_no + 1}/{total_batches}", flush=True)
                 committed_batch_paths.append(str(final_path))
                 continue
 
             if temp_path.exists():
                 shutil.rmtree(str(temp_path), ignore_errors=True)
 
-            print(f"[GOLD] Computing batch {batch_no + 1}/{total_batches}", flush=True)
-            batch_returns = stock_base_cached.filter(F.col("date").isin(batch_dates)).select("ticker", "date", "daily_return")
+            batch_returns = (
+                stock_base_cached.filter(F.col("date").isin(batch_dates))
+                .select("ticker", "date", "daily_return")
+            )
             batch_result = (
                 weights_cached.join(batch_returns, "ticker", "inner")
                 .groupBy("id_investor", "date")
-                .agg(F.sum(F.col("weight") * F.coalesce(F.col("daily_return"), F.lit(0.0))).alias("portfolio_return"))
+                .agg(
+                    F.sum(
+                        F.col("weight") * F.coalesce(F.col("daily_return"), F.lit(0.0))
+                    ).alias("portfolio_return")
+                )
             )
             batch_result.write.mode("overwrite").parquet(str(temp_path))
-            # Commit only after Spark finished writing the entire batch.
             if final_path.exists():
                 shutil.rmtree(str(final_path), ignore_errors=True)
             shutil.move(str(temp_path), str(final_path))
@@ -437,7 +599,9 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
         raise ValueError("Tidak ada batch portfolio_daily yang berhasil dibuat.")
 
     portfolio_daily = spark.read.parquet(*committed_batch_paths)
-    portfolio_daily = materialize_parquet(portfolio_daily, "_staging_portfolio_daily_compacted", spark, "portfolio_daily compacted")
+    portfolio_daily = materialize_parquet(
+        portfolio_daily, "_staging_portfolio_daily_compacted", spark, "portfolio_daily compacted", gold_dir
+    )
 
     w_order = Window.partitionBy("id_investor").orderBy("date")
     w_running = w_order.rowsBetween(Window.unboundedPreceding, Window.currentRow)
@@ -466,8 +630,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
             ),
         )
     )
-
-    portfolio_curve = materialize_parquet(portfolio_curve, "_staging_portfolio_curve", spark, "portfolio_curve")
+    portfolio_curve = materialize_parquet(portfolio_curve, "_staging_portfolio_curve", spark, "portfolio_curve", gold_dir)
 
     portfolio_stats = (
         portfolio_curve.groupBy("id_investor")
@@ -497,8 +660,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
         .withColumn("var_95_harian", F.greatest(F.lit(0.0), -F.col("_q05") * 100.0))
         .withColumn("max_drawdown", F.abs(F.coalesce(F.col("_min_drawdown"), F.lit(0.0))))
     )
-
-    portfolio_stats = materialize_parquet(portfolio_stats, "_staging_portfolio_stats", spark, "portfolio_stats")
+    portfolio_stats = materialize_parquet(portfolio_stats, "_staging_portfolio_stats", spark, "portfolio_stats", gold_dir)
 
     portfolio_tail = (
         portfolio_curve.join(
@@ -523,14 +685,12 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
         )
         .select("id_investor", "cvar_95_harian")
     )
-
-    portfolio_tail = materialize_parquet(portfolio_tail, "_staging_portfolio_tail", spark, "portfolio_tail")
+    portfolio_tail = materialize_parquet(portfolio_tail, "_staging_portfolio_tail", spark, "portfolio_tail", gold_dir)
 
     hhi = weights.groupBy("id_investor").agg(
         F.sum(F.pow("weight", 2)).alias("_hhi")
     )
 
-    # Mean positive off-diagonal correlation of tickers held by each investor.
     wa = weights.select("id_investor", F.col("ticker").alias("ticker_a"))
     wb = weights.select("id_investor", F.col("ticker").alias("ticker_b"))
     held_pairs = (
@@ -604,13 +764,9 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
             ),
         )
     )
+    risk_components = materialize_parquet(risk_components, "_staging_risk_components", spark, "risk_components", gold_dir)
 
-    risk_components = materialize_parquet(risk_components, "_staging_risk_components", spark, "risk_components")
-
-    holding_totals = holding_totals.withColumnRenamed(
-        "id_investor",
-        "investor_id"
-    )
+    holding_totals = holding_totals.withColumnRenamed("id_investor", "investor_id")
 
     gold_portfolio = (
         investor.select("investor_id", "risk_profile", "provinsi", "pulau")
@@ -646,65 +802,142 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     })
 
     # ------------------------------------------------------------------
-    # 4. Hierarchical regional rollup
+    # 4. Hierarchical Regional Rollup using Native .rollup() + grouping_id
+    #    Mendukung agregasi keseluruhan & per bulan (K3 RM Cabang Alya)
     # ------------------------------------------------------------------
-    investor_tx = tx.groupBy(
-        F.col("id_investor").alias("investor_id")
-    ).agg(F.sum("nilai_tx").alias("total_nilai_transaksi"))
+    tx_all = transaksi.withColumn(
+        "bulan",
+        F.date_format(F.col("waktu_order").cast("timestamp"), "yyyy-MM")
+        if "waktu_order" in transaksi.columns
+        else F.lit("ALL"),
+    ).withColumn(
+        "nilai_tx",
+        F.when(
+            F.upper(F.col("status")) == "FILLED",
+            F.col("lot").cast("double") * F.lit(LOT_SIZE) * F.col("harga").cast("double"),
+        ).otherwise(0.0),
+    ).withColumn(
+        "fee_val",
+        F.when(
+            F.upper(F.col("status")) == "FILLED",
+            F.coalesce(F.col("fee").cast("double"), F.lit(0.0)),
+        ).otherwise(0.0),
+    )
 
-    rollup_base = gold_portfolio.join(
-        investor_tx, "investor_id", "left"
-    ).fillna({"total_nilai_transaksi": 0.0})
+    tx_inv_monthly = tx_all.groupBy(
+        F.col("id_investor").alias("investor_id"), "bulan"
+    ).agg(
+        F.count("*").alias("n_order"),
+        F.sum(F.when(F.upper(F.col("status")) != "FILLED", 1).otherwise(0)).alias("n_batal"),
+        F.sum("nilai_tx").alias("total_nilai_transaksi"),
+        F.sum("fee_val").alias("total_fee"),
+    )
 
-    grouping_sets = [
-        ([], "NASIONAL"),
-        (["pulau"], "PULAU"),
-        (["pulau", "provinsi"], "PROVINSI"),
-        (["pulau", "provinsi", "risk_profile"], "PROVINSI_PROFIL"),
-    ]
-    rollup_parts = []
-    for group_cols, level in grouping_sets:
-        if group_cols:
-            part = rollup_base.groupBy(*group_cols).agg(
-                F.count("investor_id").alias("jumlah_investor"),
-                F.sum("total_nilai_transaksi").alias("total_nilai_transaksi"),
-                F.avg("total_nilai_portofolio").alias("rata_rata_portofolio"),
-                F.avg("var_95_harian").alias("rata_rata_var_95"),
-                F.avg("regime_adjusted_risk_score").alias("rata_rata_risk_score"),
-            )
-        else:
-            part = rollup_base.agg(
-                F.count("investor_id").alias("jumlah_investor"),
-                F.sum("total_nilai_transaksi").alias("total_nilai_transaksi"),
-                F.avg("total_nilai_portofolio").alias("rata_rata_portofolio"),
-                F.avg("var_95_harian").alias("rata_rata_var_95"),
-                F.avg("regime_adjusted_risk_score").alias("rata_rata_risk_score"),
-            )
-        for col_name in ["pulau", "provinsi", "risk_profile"]:
-            if col_name not in part.columns:
-                part = part.withColumn(col_name, F.lit(None).cast("string"))
-        part = (
-            part.withColumn("level_agregasi", F.lit(level))
-            .withColumn("_computed_at", computed_col)
-            .select(
-                "level_agregasi", "pulau", "provinsi", "risk_profile",
-                "jumlah_investor", "total_nilai_transaksi",
-                "rata_rata_portofolio", "rata_rata_var_95",
-                "rata_rata_risk_score", "_computed_at",
-            )
+    rollup_monthly_base = (
+        tx_inv_monthly.join(
+            gold_portfolio.select(
+                "investor_id", "pulau", "provinsi", "risk_profile",
+                "total_nilai_portofolio", "var_95_harian", "regime_adjusted_risk_score",
+            ),
+            "investor_id",
+            "inner",
         )
-        rollup_parts.append(part)
+        .withColumnRenamed("risk_profile", "profil_risiko")
+    )
 
-    gold_rollup = rollup_parts[0]
-    for part in rollup_parts[1:]:
-        gold_rollup = gold_rollup.unionByName(part)
+    # Native PySpark .rollup() dengan grouping_id (0..15)
+    rollup_monthly = (
+        rollup_monthly_base
+        .rollup("bulan", "pulau", "provinsi", "profil_risiko")
+        .agg(
+            F.grouping_id("bulan", "pulau", "provinsi", "profil_risiko").alias("grouping_id"),
+            F.countDistinct("investor_id").alias("jumlah_investor"),
+            F.sum("n_order").cast("bigint").alias("n_order"),
+            F.sum("n_batal").cast("bigint").alias("n_batal"),
+            F.sum("total_nilai_transaksi").alias("total_nilai_transaksi"),
+            F.sum("total_fee").alias("total_fee"),
+            F.avg("total_nilai_portofolio").alias("rata_rata_portofolio"),
+            F.avg("var_95_harian").alias("rata_rata_var_95"),
+            F.avg("regime_adjusted_risk_score").alias("rata_rata_risk_score"),
+        )
+        .withColumn(
+            "level_agregasi",
+            F.when(F.col("grouping_id") == 15, F.lit("NASIONAL"))
+            .when(F.col("grouping_id") == 7, F.lit("BULAN_NASIONAL"))
+            .when(F.col("grouping_id") == 3, F.lit("BULAN_PULAU"))
+            .when(F.col("grouping_id") == 1, F.lit("BULAN_PROVINSI"))
+            .when(F.col("grouping_id") == 0, F.lit("BULAN_PROVINSI_PROFIL"))
+            .otherwise(F.lit("ROLLUP_CUSTOM")),
+        )
+    )
+
+    # All-time regional hierarchy (.rollup pulau -> provinsi -> profil_risiko, bulan=NULL)
+    inv_alltime = tx_all.groupBy(F.col("id_investor").alias("investor_id")).agg(
+        F.count("*").alias("n_order"),
+        F.sum(F.when(F.upper(F.col("status")) != "FILLED", 1).otherwise(0)).alias("n_batal"),
+        F.sum("nilai_tx").alias("total_nilai_transaksi"),
+        F.sum("fee_val").alias("total_fee"),
+    )
+    rollup_alltime_base = (
+        gold_portfolio.join(inv_alltime, "investor_id", "left")
+        .fillna({"n_order": 0, "n_batal": 0, "total_nilai_transaksi": 0.0, "total_fee": 0.0})
+        .withColumnRenamed("risk_profile", "profil_risiko")
+    )
+    rollup_alltime = (
+        rollup_alltime_base
+        .rollup("pulau", "provinsi", "profil_risiko")
+        .agg(
+            (F.lit(8) + F.grouping_id("pulau", "provinsi", "profil_risiko")).alias("grouping_id"),
+            F.countDistinct("investor_id").alias("jumlah_investor"),
+            F.sum("n_order").cast("bigint").alias("n_order"),
+            F.sum("n_batal").cast("bigint").alias("n_batal"),
+            F.sum("total_nilai_transaksi").alias("total_nilai_transaksi"),
+            F.sum("total_fee").alias("total_fee"),
+            F.avg("total_nilai_portofolio").alias("rata_rata_portofolio"),
+            F.avg("var_95_harian").alias("rata_rata_var_95"),
+            F.avg("regime_adjusted_risk_score").alias("rata_rata_risk_score"),
+        )
+        .filter(F.col("grouping_id") < 15)  # Grand total (15) sudah ada di rollup_monthly
+        .withColumn("bulan", F.lit(None).cast("string"))
+        .withColumn(
+            "level_agregasi",
+            F.when(F.col("grouping_id") == 11, F.lit("PULAU"))
+            .when(F.col("grouping_id") == 9, F.lit("PROVINSI"))
+            .when(F.col("grouping_id") == 8, F.lit("PROVINSI_PROFIL"))
+            .otherwise(F.lit("ROLLUP_WILAYAH")),
+        )
+    )
+
+    select_rollup_cols = [
+        "grouping_id",
+        "level_agregasi",
+        "bulan",
+        "pulau",
+        "provinsi",
+        "profil_risiko",
+        "jumlah_investor",
+        "n_order",
+        "n_batal",
+        "total_nilai_transaksi",
+        "total_fee",
+        "rata_rata_portofolio",
+        "rata_rata_var_95",
+        "rata_rata_risk_score",
+    ]
+    gold_rollup = (
+        rollup_monthly.select(*select_rollup_cols)
+        .unionByName(rollup_alltime.select(*select_rollup_cols))
+        .withColumn("risk_profile", F.col("profil_risiko"))
+        .withColumn("_computed_at", computed_col)
+    )
     gold_rollup = round_columns(gold_rollup, {
-        "total_nilai_transaksi": 2, "rata_rata_portofolio": 2,
-        "rata_rata_var_95": 4, "rata_rata_risk_score": 2,
+        "total_nilai_transaksi": 2, "total_fee": 2,
+        "rata_rata_portofolio": 2, "rata_rata_var_95": 4,
+        "rata_rata_risk_score": 2,
     })
 
     # ------------------------------------------------------------------
-    # 5. Sector allocation
+    # 5. Sector Allocation
     # ------------------------------------------------------------------
     total_market_tx = (
         gold_emiten.agg(F.sum("total_nilai_transaksi").alias("total")).first()["total"]
@@ -739,6 +972,9 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     })
 
     return {
+        "gold_kinerja_saham": gold_kinerja,
+        "gold_risiko_saham": gold_risiko_saham,
+        "gold_kovarians": gold_kovarians,
         "gold_emiten_metrics": gold_emiten,
         "gold_correlation_matrix": gold_corr,
         "gold_portfolio_summary": gold_portfolio,
@@ -747,9 +983,11 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR):
     }
 
 
-def run_gold_transformation() -> dict:
+def run_gold_transformation(silver_dir: Path = SILVER_DIR, gold_dir: Path = GOLD_DIR) -> dict:
     started_at = datetime.now()
-    GOLD_DIR.mkdir(parents=True, exist_ok=True)
+    gold_dir = Path(gold_dir)
+    silver_dir = Path(silver_dir)
+    gold_dir.mkdir(parents=True, exist_ok=True)
 
     spark = (
         SparkSession.builder
@@ -769,22 +1007,23 @@ def run_gold_transformation() -> dict:
     spark.sparkContext.setLogLevel("WARN")
 
     print("=" * 68)
-    print("GOLD TRANSFORMATION - NATIVE PYSPARK")
-    print(f"Input Silver : {SILVER_DIR}")
-    print(f"Output Gold  : {GOLD_DIR}")
+    print(f"GOLD TRANSFORMATION - NATIVE PYSPARK (T={TRADING_DAYS_PER_YEAR})")
+    print(f"Input Silver : {silver_dir}")
+    print(f"Output Gold  : {gold_dir}")
     print("=" * 68)
 
     try:
-        outputs = build_gold_tables(spark, SILVER_DIR)
+        outputs = build_gold_tables(spark, silver_dir=silver_dir, gold_dir=gold_dir)
         report = {
             "engine": "pyspark_native",
+            "trading_days_per_year": TRADING_DAYS_PER_YEAR,
             "computed_at": started_at.isoformat(),
             "tables": {},
         }
-        for table_name in GOLD_TABLES:
+        for table_name in CORE_GOLD_TABLES:
             print(f"\n[PROCESSING] {table_name}", flush=True)
             df = outputs[table_name]
-            output_path = GOLD_DIR / table_name
+            output_path = gold_dir / table_name
             df.write.mode("overwrite").parquet(str(output_path))
             row_count = spark.read.parquet(str(output_path)).count()
             report["tables"][table_name] = {
@@ -793,11 +1032,11 @@ def run_gold_transformation() -> dict:
             }
             print(f"[OK] {table_name:28} -> {row_count:>10,} rows")
 
-        print("\n[PROCESSING] R2 Supplementary Analytics (Cube, HKI Benchmark, Metadata)", flush=True)
-        r2_report = run_supplementary_gold_analytics(spark, silver_dir=SILVER_DIR, gold_dir=GOLD_DIR)
+        print("\n[PROCESSING] R2 Supplementary Analytics (Cube, K1-K7, HKI Benchmark, Metadata)", flush=True)
+        r2_report = run_supplementary_gold_analytics(spark, silver_dir=silver_dir, gold_dir=gold_dir)
         report["r2_analytics"] = r2_report["tables"]
 
-        (GOLD_DIR / "gold_pipeline_report.json").write_text(
+        (gold_dir / "gold_pipeline_report.json").write_text(
             json.dumps(report, indent=4), encoding="utf-8"
         )
         elapsed = (datetime.now() - started_at).total_seconds()
@@ -807,9 +1046,9 @@ def run_gold_transformation() -> dict:
         spark.stop()
 
     print("\n[STORAGE] Exporting Gold tables atomically to dist/gold.duckdb...", flush=True)
-    storage_report = export_gold_storage(gold_dir=GOLD_DIR)
+    storage_report = export_gold_storage(gold_dir=gold_dir)
     report["storage"] = storage_report
-    (GOLD_DIR / "gold_pipeline_report.json").write_text(
+    (gold_dir / "gold_pipeline_report.json").write_text(
         json.dumps(report, indent=4), encoding="utf-8"
     )
     print(f"[STORAGE] DuckDB status  : {storage_report['duckdb']['status']} ({storage_report['duckdb']['duckdb_path']})")

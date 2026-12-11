@@ -1,4 +1,4 @@
-"""
+﻿"""
 Atomic Gold Layer Storage Writer (R2.4).
 
 Menyediakan penyimpanan ganda dari lapisan Gold Parquet (`data/gold/gold_*`):
@@ -26,13 +26,23 @@ from config.config import GOLD_DIR
 DEFAULT_DUCKDB_PATH = PROJECT_ROOT / "dist" / "gold.duckdb"
 
 ALL_GOLD_TABLES: tuple[str, ...] = (
-    "gold_portfolio_summary",
+    "gold_kinerja_saham",
+    "gold_risiko_saham",
+    "gold_kovarians",
     "gold_emiten_metrics",
     "gold_correlation_matrix",
+    "gold_portfolio_summary",
     "gold_rollup_wilayah",
     "gold_sector_allocation",
     "gold_cube_transaksi",
+    "gold_ihsg_harian",
+    "gold_investor_aktif",
+    "gold_aktivitas_order",
+    "gold_distribusi_return",
+    "gold_intraday_bar",
+    "gold_streaming_log",
     "gold_hki_benchmark",
+    "gold_data_quality",
     "gold_metadata",
 )
 
