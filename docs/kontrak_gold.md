@@ -1,178 +1,92 @@
-# Gold Data Contract & Quantitative Specification
-## Stock Portfolio Risk Analytics
+﻿# Gold Data Contract & Quantitative Specification
+## Stock Portfolio Risk Analytics (SDT-3331)
 
-Dokumen ini merupakan spesifikasi final lapisan **Gold** dan mesin analitik kuantitatif (*Risk Engine*) untuk integrasi antara Developer 1 (ETL PySpark), Developer 2 (Quant & Analytics), Developer 3 (Streamlit UI), dan Developer 4 (QA & Testing).
-
----
-
-## 1. Formula & Metode Perhitungan Metrik Risiko
-
-Seluruh metrik dihitung menggunakan basis return harian diskrit $r_t = \frac{P_t - P_{t-1}}{P_{t-1}}$, dengan asumsi **252 hari perdagangan per tahun** ($T = 252$) dan suku bunga bebas risiko tahunan **$R_f = 6.0\%$** (`0.06`).
-
-1. **Historical Value at Risk — VaR 95% Harian (`var_95_harian`)**
-   * Menggunakan metode *Historical Simulation* pada persentil ke-5 ($q_{0.05}$) dari distribusi return harian $r_t$, disajikan dalam persentase kerugian positif:
-     $$\text{VaR}_{95\%} = \max\left(0,\; -q_{0.05}(r) \times 100\%\right)$$
-2. **Conditional VaR / Expected Shortfall 95% Harian (`cvar_95_harian`)**
-   * Rata-rata kerugian pada skenario ekstrem yang melampaui ambang $\text{VaR}_{95\%}$:
-     $$\text{CVaR}_{95\%} = \max\left(\text{VaR}_{95\%},\; -\mathbb{E}\big[r_t \mid r_t \le q_{0.05}(r)\big] \times 100\%\right)$$
-3. **Volatilitas Tahunan (`volatilitas_tahunan`)**
-   * Simpangan baku sampel return harian ($s_r$, `ddof=1`) yang disetahunkan:
-     $$\sigma_{\text{annual}} = s_r \times \sqrt{252} \times 100\%$$
-4. **Sharpe Ratio (`sharpe_ratio`)**
-   * Rasio imbal hasil berlebih tahunan terhadap volatilitas tahunan:
-     $$\text{Sharpe} = \frac{\bar{r} \times 252 - R_f}{s_r \times \sqrt{252}}$$
-5. **Beta terhadap IHSG (`beta_ihsg`)**
-   * Sensitivitas return harian emiten ($r_i$) terhadap return harian indeks acuan IHSG ($r_m$ dari `silver_indeks_harian`):
-     $$\beta_i = \frac{\text{Cov}(r_i, r_m)}{\text{Var}(r_m)}$$
-6. **Maximum Drawdown (`max_drawdown`)**
-   * Penurunan persentase maksimum dari titik puncak kumulatif (*running peak*) ke lembah terendah pada kurva nilai portofolio $V_t = \prod_{k=1}^{t}(1 + r_{p,k})$:
-     $$\text{MDD} = \max_{t} \left(\frac{\max_{s \le t} V_s - V_t}{\max_{s \le t} V_s}\right) \times 100\%$$
+Dokumen ini merupakan spesifikasi final lapisan **Gold** dan mesin analitik kuantitatif (*Risk Engine*) dari **Developer 2 (Quant & Analytics Engineer)** pada cabang `feature/quant-analytics` untuk integrasi bersama **Developer 1** (ETL PySpark), **Developer 3** (Streamlit UI), dan **Developer 4** (QA & Integration).
 
 ---
 
-## 2. Metode Orisinal Kandidat HKI: *Regime-Calibrated Portfolio Tail-Risk Score (RC-PTRS)*
+## 1. Parameter Bursa & Formula Metrik Risiko
 
-Untuk mengatasi kelemahan VaR klasik yang mengasumsikan volatilitas statis dan mengabaikan konsentrasi aset, skor komposit **RC-PTRS** (`regime_adjusted_risk_score`) dirumuskan pada rentang **$[0, 100]$**:
+Seluruh metrik risiko dan imbal hasil dihitung dari return harian diskrit $r_t = \frac{P_t - P_{t-1}}{P_{t-1}}$ dengan parameter standar proyek:
+- **Hari Perdagangan per Tahun ($T$)**: **`242` hari bursa/tahun** (`TRADING_DAYS_PER_YEAR = 242`).
+- **Suku Bunga Bebas Risiko Tahunan ($R_f$)**: **`6.0%`** (`0.06`).
+- **Transaksi Valid**: Hanya transaksi berstatus **`FILLED`** pada `silver_transaksi` (`1 lot = 100 lembar saham`).
 
-$$\text{RC-PTRS}_i = \text{clip}\!\left(100 \times \Big[ w_1 \cdot \widetilde{\text{CVaR}}_{95,i} + w_2 \cdot \text{HHI}_i + w_3 \cdot \widetilde{\text{RCM}}_i \Big],\; 0,\; 100\right)$$
+### 1.1 Metrik Harian Saham (`gold_kinerja_saham`)
+1. **Moving Average 20 & 50 Hari (`ma20`, `ma50`)**: Rata-rata harga penutupan (`close`) pada jendela 20 dan 50 hari bursa terakhir per emiten.
+2. **Volatilitas Bergulir 20 Hari (`volatilitas_20d`)**: Simpangan baku sampel return harian pada jendela 20 hari disetahunkan dengan $\sqrt{242}$.
+3. **Drawdown Harian (`drawdown`)**: $\frac{P_t}{\max_{s \le t} P_s} - 1$.
 
-### Komponen & Bobot Model
-| Komponen | Bobot | Formula | Fungsi Kuantitatif |
-|---|---|---|---|
-| **1. Tail Loss Severity** ($\widetilde{\text{CVaR}}_{95,i}$) | $w_1 = 0.45$ | $\min\!\left(1.0,\; \frac{\text{CVaR}_{95,i}}{8.0\%}\right)$ | Mengukur kedalaman kerugian ekstrem harian (tersaturasi pada ambang krisis 8%/hari). |
-| **2. Concentration Penalty** ($\text{HHI}_i$) | $w_2 = 0.30$ | $\sum_{k=1}^{N} w_{i,k}^2$ | *Herfindahl-Hirschman Index* atas bobot nilai pasar saham $w_{i,k}$ (1.0 jika hanya pegang 1 saham). |
-| **3. Regime & Contagion Multiplier** ($\widetilde{\text{RCM}}_i$) | $w_3 = 0.25$ | $\min\!\left(1.0,\; \frac{(\sigma_{\text{10d},i} / \sigma_{\text{hist},i}) \cdot \bar{\rho}_i}{1.5}\right)$ | Mengalikan lonjakan volatilitas 10 hari terakhir terhadap historis dengan rata-rata korelasi positif antar-aset portofolio ($\bar{\rho}_i$). |
-
-### Interpretasi Skor RC-PTRS
-* **$0.00 - 24.99$ (Risiko Rendah / Defensif):** Portofolio terdiversifikasi baik, *tail-risk* rendah, dan volatilitas terkini stabil.
-* **$25.00 - 49.99$ (Risiko Moderat / Terkendali):** Eksposur risiko seimbang dengan fluktuasi normal pasar.
-* **$50.00 - 74.99$ (Risiko Tinggi / Waspada):** Konsentrasi aset tinggi atau mulai terjadi peningkatan volatilitas jangka pendek.
-* **$75.00 - 100.00$ (Risiko Ekstrem / Kritis):** Kombinasi kerugian ekor (*tail loss*) tinggi, portofolio terkonsentrasi, dan korelasi antar-aset meningkat tajam.
-
----
-
-## 3. Definisi Perhitungan Nilai Portofolio & Transaksi
-
-Hanya transaksi berstatus **`FILLED`** pada `silver_transaksi` yang diperhitungkan (`1 lot = 100 lembar saham`):
-* **Net Lot per Emiten**: $\text{Lot}_{\text{net}} = \max\left(0,\; \sum \text{Lot}_{\text{BUY}} - \sum \text{Lot}_{\text{SELL}}\right)$
-* **Total Nilai Portofolio (`total_nilai_portofolio`)**: $\sum_{k} \left(\text{Lot}_{\text{net}, k} \times 100 \times P_{\text{close terakhir}, k}\right)$
-* **Total Modal Investasi (`total_modal_investasi`)**: $\max\left(0,\; \sum (\text{Lot}_{\text{BUY}} \times 100 \times P_{\text{BUY}} + \text{fee}_{\text{BUY}}) - \sum (\text{Lot}_{\text{SELL}} \times 100 \times P_{\text{SELL}} - \text{fee}_{\text{SELL}})\right)$
-* **Unrealized P&L (`unrealized_pnl`)**: $\text{Total Nilai Portofolio} - \text{Total Modal Investasi}$
-* **Return Persen (`return_persen`)**: $\left(\frac{\text{Total Nilai Portofolio}}{\text{Total Modal Investasi}} - 1\right) \times 100\%$ (bernilai `0.0` jika modal `0`).
+### 1.2 Metrik Risiko Saham & Portofolio (`gold_risiko_saham`, `gold_emiten_metrics`, `gold_portfolio_summary`)
+1. **Historical Value at Risk — VaR 95% Harian (`var_95_harian`)**:
+   $$\text{VaR}_{95\%} = \max\left(0,\; -q_{0.05}(r) \times 100\%\right)$$
+2. **Conditional VaR / Expected Shortfall 95% Harian (`cvar_95_harian`)**:
+   $$\text{CVaR}_{95\%} = \max\left(\text{VaR}_{95\%},\; -\mathbb{E}\big[r_t \mid r_t \le q_{0.05}(r)\big] \times 100\%\right)$$
+3. **Volatilitas Tahunan (`volatilitas_tahunan`)**:
+   $$\sigma_{\text{annual}} = s_r \times \sqrt{242} \times 100\%$$
+4. **Sharpe Ratio (`sharpe_ratio`)**:
+   $$\text{Sharpe} = \frac{\bar{r} \times 242 - 0.06}{s_r \times \sqrt{242}}$$
+5. **Beta terhadap IHSG (`beta_ihsg`)**:
+   $$\beta_i = \frac{\text{Cov}_{\text{pop}}(r_i, r_m)}{\text{Var}_{\text{pop}}(r_m)}$$
+6. **Maximum Drawdown (`max_drawdown`)**: Penurunan persentase maksimum dari puncak kumulatif ke lembah terendah ($|\min_t \text{drawdown}_t| \times 100\%$).
 
 ---
 
-## 4. Kesepakatan Kolom Wilayah (`provinsi` & `pulau`) & Modul Fungsi D2
+## 2. Metode Orisinal Calon HKI: *Regime-Calibrated Portfolio Tail-Risk Score (RC-PTRS)*
 
-Karena skema awal `silver_investor` belum memuat atribut geografis:
-* **Opsi Integrasi D1 (Disarankan):** Menambahkan kolom `provinsi` (STRING) dan `pulau` (STRING) pada `synthetic_generator.py` & `silver_investor` (dengan distribusi 34 provinsi dan 6 gugus pulau: `Sumatera`, `Jawa`, `Kalimantan`, `Sulawesi`, `Bali-Nusa Tenggara`, `Maluku-Papua`).
-* **Fallback Otomatis di Modul Analytics (D2):** Fungsi `ensure_pulau_pandas()` pada `src/analytics/gold_pipeline.py` memetakan `provinsi` $\rightarrow$ `pulau` secara otomatis (atau menetapkan default jika kolom belum tersedia) agar pipeline Gold tidak pernah gagal saat integrasi.
-* **Fungsi Inti pada `src/analytics/gold_pipeline.py`:** `compute_all_gold_tables_pandas()` dan `compute_rc_ptrs()` mendukung eksekusi `--engine local` maupun `--engine spark`.
+Skor komposit **RC-PTRS** (`regime_adjusted_risk_score`) dirumuskan pada rentang **$[0, 100]$** untuk menangkap risiko ekor (*tail loss*), konsentrasi portofolio, dan lonjakan korelasi-volatilitas jangka pendek secara simultan:
+
+$$\text{RC-PTRS}_i = \text{clip}\!\left(100 \times \Big[ 0.45 \cdot \widetilde{\text{CVaR}}_{95,i} + 0.30 \cdot \text{HHI}_i + 0.25 \cdot \widetilde{\text{RCM}}_i \Big],\; 0,\; 100\right)$$
+
+- **Tail Loss Severity ($w_1 = 0.45$)**: $\widetilde{\text{CVaR}}_{95,i} = \min\!\left(1.0,\; \frac{\text{CVaR}_{95,i}}{8.0\%}\right)$.
+- **Concentration Penalty ($w_2 = 0.30$)**: $\text{HHI}_i = \sum_{k=1}^{N} w_{i,k}^2$.
+- **Regime & Contagion Multiplier ($w_3 = 0.25$)**: $\widetilde{\text{RCM}}_i = \min\!\left(1.0,\; \frac{(\sigma_{\text{10d},i} / \sigma_{\text{hist},i}) \cdot \bar{\rho}_i}{1.5}\right)$.
+
+| Rentang Skor | Kategori Risiko | Interpretasi |
+|---|---|---|
+| `0.00 - 24.99` | Rendah / Defensif | Portofolio terdiversifikasi baik dengan *tail-risk* rendah. |
+| `25.00 - 49.99` | Moderat / Terkendali | Eksposur risiko seimbang dengan fluktuasi normal pasar. |
+| `50.00 - 74.99` | Tinggi / Waspada | Konsentrasi aset tinggi atau terjadi kenaikan volatilitas terkini. |
+| `75.00 - 100.00` | Ekstrem / Kritis | Kerugian ekor tinggi, portofolio terkonsentrasi, dan korelasi meningkat tajam. |
 
 ---
 
-## 5. Skema & Contoh Output 5 Tabel Gold (`data/gold/*.parquet`)
+## 3. Daftar Lengkap 18 Tabel Gold (`dist/gold.duckdb` & PostgreSQL)
 
-### 5.1 `gold_portfolio_summary`
-* **Tipe Kolom:** `investor_id` (STRING), `risk_profile` (STRING), `provinsi` (STRING), `pulau` (STRING), `total_nilai_portofolio` (DOUBLE), `total_modal_investasi` (DOUBLE), `unrealized_pnl` (DOUBLE), `return_persen` (DOUBLE), `jumlah_emiten` (INT), `var_95_harian` (DOUBLE), `cvar_95_harian` (DOUBLE), `volatilitas_tahunan` (DOUBLE), `sharpe_ratio` (DOUBLE), `max_drawdown` (DOUBLE), `regime_adjusted_risk_score` (DOUBLE), `_computed_at` (TIMESTAMP).
-* **Contoh Baris:**
-```json
-{
-  "investor_id": "INV-0001",
-  "risk_profile": "Moderat",
-  "provinsi": "Jawa Barat",
-  "pulau": "Jawa",
-  "total_nilai_portofolio": 48500000.00,
-  "total_modal_investasi": 45000000.00,
-  "unrealized_pnl": 3500000.00,
-  "return_persen": 7.7778,
-  "jumlah_emiten": 4,
-  "var_95_harian": 1.6240,
-  "cvar_95_harian": 2.1850,
-  "volatilitas_tahunan": 18.4500,
-  "sharpe_ratio": 1.1420,
-  "max_drawdown": 6.3200,
-  "regime_adjusted_risk_score": 34.85
-}
+Seluruh tabel ditulis sebagai Parquet di `data/gold/<nama_tabel>/` oleh PySpark dan dimuat secara atomik (`os.replace`) ke **`dist/gold.duckdb`** serta disinkronkan ke PostgreSQL 17 untuk Mode Server.
 
-```
+### 3.1 Agregasi Multidimensi & Inti Portofolio (R2.1 – R2.2)
+1. **`gold_cube_transaksi`**: OLAP Cube 3 dimensi (`bulan`, `sektor`, `profil_risiko`) dengan kolom `gid` (`0` = detail penuh, `7` = total keseluruhan yang konsisten dengan Silver) dan kolom khusus aditif (`n_order`, `n_batal`, `nilai_transaksi`, `total_fee`, `sum_return`, `n_return`). **Aplikasi wajib memfilter satu nilai `gid` sebelum menjumlahkan.**
+2. **`gold_rollup_wilayah`**: Agregasi hierarkis `ROLLUP(pulau, provinsi, risk_profile)` (`NASIONAL`, `PULAU`, `PROVINSI`, `PROVINSI_PROFIL`).
+3. **`gold_kinerja_saham`**: Deret harian `tanggal`, `kode`, `open`, `high`, `low`, `close`, `volume`, `return_harian`, `ma20`, `ma50`, `volatilitas_20d`, `drawdown`.
+4. **`gold_risiko_saham`**: Ringkasan risiko 120 saham (`kode`, `nama`, `sektor`, `harga_terakhir`, `return_tahunan`, `volatilitas_tahunan`, `var_95_harian`, `cvar_95_harian`, `sharpe_ratio`, `beta_ihsg`, `max_drawdown`).
+5. **`gold_kovarians`**: Matriks kovarians return harian $120 \times 120$ (`14.400` baris: `kode_a`, `kode_b`, `kovarians_harian`, `korelasi_pearson`) hasil *self-join* per tanggal di Spark.
+6. **`gold_portfolio_summary`**: Ringkasan kekayaan dan metrik risiko per `investor_id` (termasuk `regime_adjusted_risk_score`).
+7. **`gold_emiten_metrics`**: Metrik kinerja, risiko, dan volume perdagangan per `ticker`.
+8. **`gold_correlation_matrix`**: Pasangan korelasi dan kovarians antar-emiten beserta metadata sektor.
+9. **`gold_sector_allocation`**: Distribusi transaksi, porsi %, rata-rata return, dan volatilitas per `sector`.
 
-### 5.2 `gold_emiten_metrics`
+### 3.2 Kebutuhan Visualisasi & Streaming (K1 – K7)
+10. **`gold_investor_aktif`**: Agregasi jumlah investor aktif dan frekuensi transaksi per bulan dan segmen.
+11. **`gold_ihsg_harian`**: Pergerakan harian indeks acuan IHSG (`tanggal`, `kode_indeks`, `close_ihsg`, `return_ihsg`).
+12. **`gold_aktivitas_order`**: Pola distribusi order berdasarkan jam dan hari perdagangan (`heatmap`).
+13. **`gold_distribusi_return`**: Statistik kuartil (`min`, `q1`, `median`, `q3`, `max`) return portofolio per profil risiko.
+14. **`gold_intraday_bar`**: Agregasi OHLCV bar intraday interval `1` dan `5` menit beserta penanda `is_anomali` ($\ge 5\%$).
+15. **`gold_streaming_log`**: Status kesehatan aliran *streaming* (`total_event_intraday`, `jumlah_emiten_aktif`, `jumlah_anomali`, `status_stream`).
 
-* **Tipe Kolom:** `ticker` (STRING), `company_name` (STRING), `sector` (STRING), `harga_terakhir` (DOUBLE), `return_1d_persen` (DOUBLE), `return_total_persen` (DOUBLE), `volatilitas_tahunan` (DOUBLE), `var_95_harian` (DOUBLE), `cvar_95_harian` (DOUBLE), `sharpe_ratio` (DOUBLE), `beta_ihsg` (DOUBLE), `total_lot_diperdagangkan` (BIGINT), `total_nilai_transaksi` (DOUBLE), `_computed_at` (TIMESTAMP).
-* **Contoh Baris:**
+### 3.3 Evaluasi HKI, Kualitas Data & Metadata (R2.3 – R2.4)
+16. **`gold_hki_benchmark`**: Perbandingan skor **RC-PTRS** terhadap *baseline* VaR 95% klasik.
+17. **`gold_data_quality`**: Audit jumlah baris, baris ditolak, duplikat, persentase validitas, dan status QA lapisan Silver & Gold.
+18. **`gold_metadata`**: Tata kelola tabel Gold (`table_name`, `row_count`, `column_count`, `description`, `pipeline_engine`, **`loaded_at`**, `_computed_at`). Kolom **`loaded_at`** dipakai Developer 3 sebagai kunci versi `@st.cache_data`.
 
-```json
-{
-  "ticker": "BBCA",
-  "company_name": "Bank Central Asia Tbk",
-  "sector": "Keuangan",
-  "harga_terakhir": 9950.00,
-  "return_1d_persen": 0.5051,
-  "return_total_persen": 12.4294,
-  "volatilitas_tahunan": 19.8210,
-  "var_95_harian": 1.8500,
-  "cvar_95_harian": 2.4100,
-  "sharpe_ratio": 1.3250,
-  "beta_ihsg": 1.0840,
-  "total_lot_diperdagangkan": 1420,
-  "total_nilai_transaksi": 1412900000.00
-}
+---
 
-```
+## 4. Kontrak Fungsi Python untuk Aplikasi (Bebas PySpark & Pandas)
 
-### 5.3 `gold_correlation_matrix`
-
-* **Tipe Kolom:** `ticker_a` (STRING), `ticker_b` (STRING), `sector_a` (STRING), `sector_b` (STRING), `korelasi_pearson` (DOUBLE), `kovarians_harian` (DOUBLE), `_computed_at` (TIMESTAMP).
-* **Contoh Baris:**
-
-```json
-{
-  "ticker_a": "BBCA",
-  "ticker_b": "BBRI",
-  "sector_a": "Keuangan",
-  "sector_b": "Keuangan",
-  "korelasi_pearson": 0.642150,
-  "kovarians_harian": 0.00014230
-}
-
-```
-
-### 5.4 `gold_rollup_wilayah`
-
-* **Tipe Kolom:** `level_agregasi` (STRING: `NASIONAL` | `PULAU` | `PROVINSI` | `PROVINSI_PROFIL`), `pulau` (STRING), `provinsi` (STRING), `risk_profile` (STRING), `jumlah_investor` (BIGINT), `total_nilai_transaksi` (DOUBLE), `rata_rata_portofolio` (DOUBLE), `rata_rata_var_95` (DOUBLE), `rata_rata_risk_score` (DOUBLE), `_computed_at` (TIMESTAMP).
-* **Contoh Baris:**
-
-```json
-{
-  "level_agregasi": "PULAU",
-  "pulau": "Jawa",
-  "provinsi": null,
-  "risk_profile": null,
-  "jumlah_investor": 12,
-  "total_nilai_transaksi": 1854000000.00,
-  "rata_rata_portofolio": 52400000.00,
-  "rata_rata_var_95": 1.7120,
-  "rata_rata_risk_score": 36.40
-}
-
-```
-
-### 5.5 `gold_sector_allocation`
-
-* **Tipe Kolom:** `sector` (STRING), `jumlah_emiten` (INT), `total_nilai_transaksi` (DOUBLE), `porsi_transaksi_persen` (DOUBLE), `rata_rata_return_persen` (DOUBLE), `rata_rata_volatilitas` (DOUBLE), `_computed_at` (TIMESTAMP).
-* **Contoh Baris:**
-
-```json
-{
-  "sector": "Keuangan",
-  "jumlah_emiten": 3,
-  "total_nilai_transaksi": 3890000000.00,
-  "porsi_transaksi_persen": 38.4500,
-  "rata_rata_return_persen": 9.8400,
-  "rata_rata_volatilitas": 21.1500
-}
-
-```
-
-
+Aplikasi Streamlit (Developer 3) mengimpor modul berikut langsung dari Python tanpa Spark:
+- **`src.analytics.portfolio_optimizer`**:
+  - `efficient_frontier(kovarians, return_rata2, tickers=None, n_points=15, rf=0.06)` $\rightarrow$ mengembalikan titik `min_variance`, `max_sharpe`, dan kurva `frontier` berbasis `scipy.optimize.minimize` (SLSQP).
+  - `optimize_portfolio(tickers, expected_returns_annual, cov_matrix_annual, objective="max_sharpe", risk_profile="Moderat")` $\rightarrow$ bobot optimal dan skor RC-PTRS.
+  - `simulate_custom_weights(tickers, weights, expected_returns_annual, cov_matrix_annual)` $\rightarrow$ evaluasi portofolio kustom pengguna.
+- **`src.analytics.duckdb_queries`**:
+  - `GoldDuckDBAdapter(duckdb_path="dist/gold.duckdb")`: koneksi `read_only=True` dengan keluaran berbasis PyArrow / tipe bawaan Python.

@@ -211,3 +211,80 @@ def simulate_custom_weights(
         effective_n=round(eff_n, 2),
         method="custom_simulation",
     )
+
+
+def efficient_frontier(
+    kovarians: np.ndarray,
+    return_rata2: np.ndarray,
+    tickers: list[str] | None = None,
+    n_points: int = 15,
+    rf: float = RISK_FREE_RATE_ANNUAL,
+) -> dict[str, object]:
+    """
+    [R2.2] Menghitung kurva Efficient Frontier (Markowitz Mean-Variance)
+    menggunakan SciPy SLSQP tanpa ketergantungan PySpark maupun Pandas.
+    """
+    cov = np.asarray(kovarians, dtype=float)
+    mu = np.asarray(return_rata2, dtype=float)
+
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError("Matriks kovarians harus berbentuk persegi 2D (N x N).")
+    n = cov.shape[0]
+    if n < 2 or mu.ndim != 1 or mu.shape[0] != n:
+        raise ValueError("Minimal 2 saham diperlukan dan panjang return_rata2 harus sama dengan dimensi kovarians.")
+    if n_points < 2:
+        raise ValueError("n_points minimal bernilai 2.")
+
+    asset_names = tickers if (tickers and len(tickers) == n) else [f"ASSET_{i+1}" for i in range(n)]
+    min_var_res = optimize_portfolio(asset_names, mu, cov, objective="min_variance", risk_profile="Agresif", max_weight=1.0, rf=rf)
+    max_sharpe_res = optimize_portfolio(asset_names, mu, cov, objective="max_sharpe", risk_profile="Agresif", max_weight=1.0, rf=rf)
+
+    r_min = min_var_res.expected_return_annual / 100.0
+    r_max = max(float(np.max(mu)), r_min)
+    target_returns = np.linspace(r_min, r_max, n_points)
+
+    w0 = np.full(n, 1.0 / n, dtype=float)
+    bounds = [(0.0, 1.0) for _ in range(n)]
+    frontier_points: list[dict[str, object]] = []
+
+    for target_r in target_returns:
+        constraints = [
+            {"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
+            {"type": "eq", "fun": lambda w, tr=target_r: float(np.dot(w, mu)) - tr},
+        ]
+        opt = minimize(
+            lambda w: float(w.T @ cov @ w),
+            w0,
+            method="SLSQP",
+            bounds=bounds,
+            constraints=constraints,
+            options={"maxiter": 400, "ftol": 1e-9},
+        )
+        w_pt = np.clip(opt.x if opt.success else w0, 0.0, 1.0)
+        w_sum = float(np.sum(w_pt))
+        w_pt = (w_pt / w_sum) if w_sum > 0 else w0
+        ret, vol, sharpe, hhi, _ = _portfolio_stats(w_pt, mu, cov, rf=rf)
+        frontier_points.append({
+            "expected_return_annual": round(ret * 100.0, 4),
+            "volatility_annual": round(vol * 100.0, 4),
+            "sharpe_ratio": round(sharpe, 4),
+            "hhi": round(hhi, 4),
+            "weights": [round(float(x), 6) for x in w_pt],
+        })
+
+    return {
+        "tickers": asset_names,
+        "min_variance": {
+            "expected_return_annual": min_var_res.expected_return_annual,
+            "volatility_annual": min_var_res.volatility_annual,
+            "sharpe_ratio": min_var_res.sharpe_ratio,
+            "weights": min_var_res.weights,
+        },
+        "max_sharpe": {
+            "expected_return_annual": max_sharpe_res.expected_return_annual,
+            "volatility_annual": max_sharpe_res.volatility_annual,
+            "sharpe_ratio": max_sharpe_res.sharpe_ratio,
+            "weights": max_sharpe_res.weights,
+        },
+        "frontier": frontier_points,
+    }

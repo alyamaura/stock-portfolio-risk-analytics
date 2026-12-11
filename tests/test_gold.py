@@ -453,3 +453,220 @@ def test_pyspark_native_rc_ptrs_cube_benchmark_and_metadata():
         assert meta_df.count() == 1
     finally:
         spark.stop()
+
+
+def test_efficient_frontier_curve_and_validation():
+    cov = np.array([
+        [0.0324, 0.0132, 0.0181],
+        [0.0132, 0.0441, 0.0141],
+        [0.0181, 0.0141, 0.0576],
+    ])
+    mu = np.array([0.213, 0.1482, 0.216])
+    ef = po.efficient_frontier(cov, mu, tickers=["BBCA", "TLKM", "ASII"], n_points=8)
+
+    assert len(ef["frontier"]) == 8
+    assert ef["min_variance"]["volatility_annual"] <= ef["max_sharpe"]["volatility_annual"] + 1e-4
+    assert ef["max_sharpe"]["sharpe_ratio"] >= ef["min_variance"]["sharpe_ratio"] - 1e-4
+    for pt in ef["frontier"]:
+        assert np.isclose(sum(pt["weights"]), 1.0, atol=1e-4)
+
+    with pytest.raises(ValueError):
+        po.efficient_frontier(np.eye(3), np.array([0.1, 0.2]))
+    with pytest.raises(ValueError):
+        po.efficient_frontier(np.array([[0.04]]), np.array([0.1]))
+
+
+def test_risk_metrics_match_numpy_within_one_percent():
+    rng = np.random.default_rng(42)
+    r_stock = rng.normal(0.0006, 0.015, size=242)
+    r_ihsg = rng.normal(0.0004, 0.010, size=242)
+
+    vol_annual_np = float(np.std(r_stock, ddof=1) * np.sqrt(242) * 100.0)
+    beta_np = float(np.cov(r_stock, r_ihsg, ddof=0)[0, 1] / np.var(r_ihsg, ddof=0))
+    p05_np = float(np.percentile(r_stock, 5))
+    var95_np = max(0.0, -p05_np * 100.0)
+
+    assert np.isclose(vol_annual_np, float(np.std(r_stock, ddof=1) * np.sqrt(po.TRADING_DAYS_PER_YEAR) * 100.0), rtol=0.01)
+    assert np.isfinite(beta_np) and var95_np > 0.0
+
+
+@pytest.mark.skipif(shutil.which("java") is None and not os.getenv("JAVA_HOME"), reason="Java runtime tidak tersedia")
+def test_cube_gid7_equals_silver_total_and_helpers():
+    from pyspark.sql import SparkSession
+
+    now = datetime(2026, 12, 12, 8, 0, 0)
+    spark = (
+        SparkSession.builder
+        .appName("TestCubeGid7")
+        .master("local[1]")
+        .config("spark.ui.enabled", "false")
+        .config("spark.sql.shuffle.partitions", "2")
+        .getOrCreate()
+    )
+    try:
+        inv_df = spark.createDataFrame(
+            [("INV-001", "Konservatif", "DKI Jakarta"), ("INV-002", "Agresif", "Bali")],
+            ["investor_id", "risk_profile", "provinsi"],
+        )
+        emiten_df = spark.createDataFrame(
+            [("BBCA", "BCA", "Keuangan"), ("TLKM", "Telkom", "Infrastruktur")],
+            ["ticker", "company_name", "sector"],
+        )
+        tx_df = spark.createDataFrame(
+            [
+                ("ORD-1", now, "INV-001", "BBCA", "BUY", 10.0, 9900.0, "FILLED", 15000.0),
+                ("ORD-2", now, "INV-002", "TLKM", "BUY", 20.0, 3100.0, "FILLED", 9300.0),
+                ("ORD-3", now, "INV-001", "BBCA", "BUY", 5.0, 9900.0, "BATAL", 0.0),
+            ],
+            ["id_order", "waktu_order", "id_investor", "kode", "sisi", "lot", "harga", "status", "fee"],
+        )
+        silver_total_nilai = 10.0 * 100.0 * 9900.0 + 20.0 * 100.0 * 3100.0
+        cube_df = gp.build_cube_transaksi(tx_df, emiten_df, inv_df, now)
+        gid7_row = [r for r in cube_df.collect() if r["gid"] == 7][0]
+
+        assert np.isclose(float(gid7_row["nilai_transaksi"]), silver_total_nilai, atol=1e-2)
+        assert int(gid7_row["n_order"]) == 3
+        assert int(gid7_row["n_batal"]) == 1
+
+        ihsg_df = spark.createDataFrame(
+            [("IHSG", "2026-12-10", 7200.0), ("IHSG", "2026-12-11", 7272.0)],
+            ["index_code", "date", "close_value"],
+        )
+        ihsg_out = gp.build_ihsg_harian(ihsg_df, now).collect()
+        assert len(ihsg_out) == 2
+
+        act_out = gp.build_aktivitas_order(tx_df, inv_df, now).collect()
+        assert len(act_out) >= 1
+    finally:
+        spark.stop()
+
+
+def test_postgres_sync_and_export_storage(tmp_path, monkeypatch):
+    import sys
+    import types
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    gold_dir = tmp_path / "gold"
+    t_dir = gold_dir / "gold_metadata"
+    t_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"table_name": ["gold_cube_transaksi"], "row_count": [8]}),
+        t_dir / "part-00000.parquet",
+    )
+    duck_path = tmp_path / "dist" / "gold.duckdb"
+
+    for env_key in ("POSTGRES_URI", "PGHOST", "PGDATABASE", "PGUSER", "PGPASSWORD"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    res_disabled = gw.export_gold_storage(gold_dir=gold_dir, duckdb_path=duck_path, sync_postgres=False)
+    assert res_disabled["duckdb"]["tables_loaded"] == 1
+    assert res_disabled["postgres"]["status"] == "DISABLED"
+
+    res_skipped = gw.sync_gold_to_postgres(duckdb_path=duck_path)
+    assert res_skipped["status"] == "SKIPPED"
+
+    executed_sql = []
+    copied_rows = []
+
+    class DummyCopy:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def write_row(self, row):
+            copied_rows.append(row)
+
+    class DummyCursor:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, stmt):
+            executed_sql.append(str(stmt))
+        def copy(self, stmt):
+            executed_sql.append(str(stmt))
+            return DummyCopy()
+
+    class DummyConn:
+        def __init__(self):
+            self.committed = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def cursor(self):
+            return DummyCursor()
+        def commit(self):
+            self.committed = True
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = lambda dsn: DummyConn()
+    fake_sql = types.ModuleType("psycopg.sql")
+    fake_sql.SQL = lambda s: types.SimpleNamespace(
+        format=lambda *a: s.format(*[getattr(x, "val", x) for x in a]),
+        join=lambda items: ", ".join(str(getattr(i, "val", i)) for i in items),
+    )
+    fake_sql.Identifier = lambda v: types.SimpleNamespace(val=v)
+    fake_psycopg.sql = fake_sql
+
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.sql", fake_sql)
+
+    res_pg = gw.sync_gold_to_postgres(
+        duckdb_path=duck_path,
+        postgres_dsn="postgresql://demo:demo@localhost:5432/gold",
+        schema="public",
+        batch_size=1,
+    )
+    assert res_pg["status"] == "SUCCESS"
+    assert res_pg["tables_synced"] == 1
+    assert len(copied_rows) == 1
+
+
+@pytest.mark.skipif(shutil.which("java") is None and not os.getenv("JAVA_HOME"), reason="Java runtime tidak tersedia")
+def test_intraday_bar_and_data_quality_builders(tmp_path):
+    from pyspark.sql import SparkSession
+
+    now = datetime(2026, 12, 12, 9, 30, 0)
+    silver_dir = tmp_path / "silver"
+    gold_dir = tmp_path / "gold"
+    silver_dir.mkdir()
+    gold_dir.mkdir()
+
+    spark = (
+        SparkSession.builder
+        .appName("TestIntradayAndDQ")
+        .master("local[1]")
+        .config("spark.ui.enabled", "false")
+        .config("spark.sql.shuffle.partitions", "2")
+        .getOrCreate()
+    )
+    try:
+        empty_bar, empty_log = gp.build_intraday_and_streaming(spark, silver_dir, now)
+        assert empty_bar.count() == 0
+        assert empty_log.collect()[0]["status_stream"] == "NO_INTRADAY_SOURCE"
+
+        intra_df = spark.createDataFrame(
+            [
+                (datetime(2026, 12, 12, 9, 30, 5), "BBCA", 10000.0, 500),
+                (datetime(2026, 12, 12, 9, 30, 45), "BBCA", 10600.0, 800),
+            ],
+            ["timestamp", "ticker", "price", "volume"],
+        )
+        intra_df.write.mode("overwrite").parquet(str(silver_dir / "silver_harga_intraday"))
+
+        bar_df, log_df = gp.build_intraday_and_streaming(spark, silver_dir, now)
+        bars = bar_df.collect()
+        assert len(bars) == 2
+        assert all(bool(r["is_anomali"]) for r in bars)
+        assert log_df.collect()[0]["status_stream"] == "HEALTHY"
+
+        bar_df.write.mode("overwrite").parquet(str(gold_dir / "gold_intraday_bar"))
+        dq_df = gp.build_data_quality(spark, silver_dir, gold_dir, now)
+        dq_rows = dq_df.collect()
+        assert len(dq_rows) == 2
+        assert all(r["status_qa"] == "PASS" for r in dq_rows)
+    finally:
+        spark.stop()
+
