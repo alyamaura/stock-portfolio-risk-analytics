@@ -1,4 +1,3 @@
-
 services:
   bronze:
     build:
@@ -44,6 +43,12 @@ services:
       PYTHONPATH: /app
       PYSPARK_PYTHON: python3
       PYSPARK_DRIVER_PYTHON: python3
+      POSTGRES_URI: ${POSTGRES_URI:-}
+      PGHOST: ${PGHOST:-}
+      PGPORT: ${PGPORT:-5432}
+      PGDATABASE: ${PGDATABASE:-}
+      PGUSER: ${PGUSER:-}
+      PGPASSWORD: ${PGPASSWORD:-}
     command: python -m src.gold.gold_transformation
     mem_limit: 3g
     cpus: 4

@@ -1,33 +1,43 @@
 """
-Gold Layer Transformation & Quantitative Risk Analytics Pipeline (Developer 2).
+Gold Layer Quantitative Risk & OLAP Analytics Module (R2.1 - R2.3).
 
-Mendukung Dual-Engine:
-- --engine local (default): Eksekusi cepat berbasis Pandas/PyArrow/NumPy (bebas isu winutils.exe di Windows).
-- --engine spark: Eksekusi terdistribusi berbasis PySpark untuk integrasi pipeline Big Data (Developer 1).
+100% Native PySpark implementation:
+- Tidak menggunakan Pandas, NumPy, maupun `.toPandas()`.
+- Menyediakan agregasi multi-dimensi `.cube()` dan `.rollup()`.
+- Mengimplementasikan metode orisinal kandidat HKI:
+  Regime-Calibrated Portfolio Tail-Risk Score (RC-PTRS) beserta tabel
+  evaluasi empiris terhadap baseline VaR 95% klasik (`gold_hki_benchmark`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
+import os
 import sys
+
+if os.name == 'nt':
+    os.environ.setdefault('PYSPARK_PYTHON', sys.executable)
+    os.environ.setdefault('PYSPARK_DRIVER_PYTHON', sys.executable)
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from config.config import DATA_DIR, GOLD_DIR, SILVER_DIR, SPARK_CONFIG
 
 FIXTURE_SILVER_DIR = DATA_DIR / "fixtures" / "silver"
-RISK_FREE_RATE_ANNUAL = 0.06  # Suku bunga bebas risiko acuan BI (6% per tahun)
+RISK_FREE_RATE_ANNUAL = 0.06
 TRADING_DAYS_PER_YEAR = 252
+LOT_SIZE = 100
+PERCENTILE_ACCURACY = 10000
 
-PROVINSI_TO_PULAU = {
+PROVINSI_TO_PULAU: dict[str, str] = {
     "Aceh": "Sumatera", "Sumatera Utara": "Sumatera", "Sumatera Barat": "Sumatera",
     "Riau": "Sumatera", "Kepulauan Riau": "Sumatera", "Jambi": "Sumatera",
     "Sumatera Selatan": "Sumatera", "Bangka Belitung": "Sumatera",
@@ -46,7 +56,7 @@ PROVINSI_TO_PULAU = {
 }
 
 
-def resolve_silver_dir(source_mode: str) -> Path:
+def resolve_silver_dir(source_mode: str = "silver") -> Path:
     if source_mode == "fixture":
         return FIXTURE_SILVER_DIR
     if source_mode == "silver":
@@ -54,471 +64,376 @@ def resolve_silver_dir(source_mode: str) -> Path:
     raise ValueError(f"Mode sumber tidak dikenal: {source_mode}. Pilih 'fixture' atau 'silver'.")
 
 
-def ensure_pulau_pandas(df_investor: pd.DataFrame) -> pd.DataFrame:
-    """Memastikan kolom 'provinsi' dan 'pulau' tersedia pada DataFrame investor."""
-    df = df_investor.copy()
+def ensure_pulau_spark(df_investor: DataFrame) -> DataFrame:
+    """Memastikan kolom `provinsi` dan `pulau` tersedia pada DataFrame PySpark investor."""
+    df = df_investor
     if "provinsi" not in df.columns:
-        df["provinsi"] = "DKI Jakarta"
+        df = df.withColumn("provinsi", F.lit("DKI Jakarta"))
+    else:
+        df = df.withColumn(
+            "provinsi",
+            F.coalesce(F.nullif(F.trim(F.col("provinsi")), F.lit("")), F.lit("DKI Jakarta")),
+        )
+
     if "pulau" not in df.columns:
-        df["pulau"] = df["provinsi"].map(PROVINSI_TO_PULAU).fillna("Lainnya")
+        mapping_expr = F.create_map(
+            *[item for k, v in PROVINSI_TO_PULAU.items() for item in (F.lit(k), F.lit(v))]
+        )
+        df = df.withColumn(
+            "pulau",
+            F.coalesce(mapping_expr[F.col("provinsi")], F.lit("Lainnya")),
+        )
+    else:
+        df = df.withColumn(
+            "pulau",
+            F.coalesce(F.nullif(F.trim(F.col("pulau")), F.lit("")), F.lit("Lainnya")),
+        )
     return df
 
 
-def compute_rc_ptrs(
-    portfolio_daily_returns: np.ndarray,
-    weights: np.ndarray,
-    tickers_held: list[str],
-    corr_matrix: pd.DataFrame,
-    cvar_95_pct: float,
-) -> float:
+def compute_rc_ptrs_spark(
+    df: DataFrame,
+    cvar_col: str = "cvar_95_harian",
+    hhi_col: str = "_hhi",
+    vol_daily_col: str = "_vol_daily",
+    sigma_recent_col: str = "_sigma_recent",
+    avg_corr_col: str = "_avg_positive_corr",
+    output_col: str = "regime_adjusted_risk_score",
+) -> DataFrame:
     """
-    [METODE ORISINAL KANDIDAT HKI]
-    Regime-Calibrated Portfolio Tail-Risk Score (RC-PTRS) pada skala 0 - 100.
+    [METODE ORISINAL KANDIDAT HKI - R2.3]
+    Menghitung Regime-Calibrated Portfolio Tail-Risk Score (RC-PTRS) [0, 100]
+    menggunakan ekspresi vektorisasi native PySpark.
+
+    Formula:
+        RC-PTRS = clip(100 * (0.45 * CVaR_norm + 0.30 * HHI + 0.25 * RCM_norm), 0, 100)
     """
     w1, w2, w3 = 0.45, 0.30, 0.25
 
-    cvar_norm = min(1.0, max(0.0, cvar_95_pct / 8.0))
-    hhi = float(np.sum(np.square(weights))) if len(weights) > 0 else 1.0
-    hhi_norm = min(1.0, max(0.0, hhi))
+    cvar_norm = F.least(
+        F.lit(1.0),
+        F.greatest(F.lit(0.0), F.coalesce(F.col(cvar_col), F.lit(0.0)) / F.lit(8.0)),
+    )
+    hhi_norm = F.least(
+        F.lit(1.0),
+        F.greatest(F.lit(0.0), F.coalesce(F.col(hhi_col), F.lit(1.0))),
+    )
+    vol_ratio = F.when(
+        F.col(vol_daily_col) > F.lit(1e-8),
+        F.coalesce(F.col(sigma_recent_col), F.col(vol_daily_col)) / F.col(vol_daily_col),
+    ).otherwise(F.lit(1.0))
 
-    if len(portfolio_daily_returns) >= 12:
-        sigma_hist = float(np.std(portfolio_daily_returns, ddof=1))
-        sigma_recent = float(np.std(portfolio_daily_returns[-10:], ddof=1))
-        vol_ratio = (sigma_recent / sigma_hist) if sigma_hist > 1e-8 else 1.0
-    else:
-        vol_ratio = 1.0
+    avg_corr = F.least(
+        F.lit(1.0),
+        F.greatest(F.lit(0.0), F.coalesce(F.col(avg_corr_col), F.lit(1.0))),
+    )
+    regime_contagion = F.least(
+        F.lit(1.0),
+        F.greatest(F.lit(0.0), (vol_ratio * avg_corr) / F.lit(1.5)),
+    )
 
-    valid_t = [t for t in tickers_held if t in corr_matrix.index]
-    if len(valid_t) > 1:
-        sub_corr = corr_matrix.loc[valid_t, valid_t].to_numpy()
-        off_diag = sub_corr[~np.eye(len(valid_t), dtype=bool)]
-        avg_corr = float(np.mean(np.clip(off_diag, 0.0, 1.0)))
-    else:
-        avg_corr = 1.0
+    raw_score = F.lit(100.0) * (
+        F.lit(w1) * cvar_norm
+        + F.lit(w2) * hhi_norm
+        + F.lit(w3) * regime_contagion
+    )
 
-    regime_contagion = min(1.0, max(0.0, (vol_ratio * avg_corr) / 1.5))
-
-    raw_score = 100.0 * (w1 * cvar_norm + w2 * hhi_norm + w3 * regime_contagion)
-    return round(float(np.clip(raw_score, 0.0, 100.0)), 2)
+    return df.withColumn(
+        output_col,
+        F.round(F.least(F.lit(100.0), F.greatest(F.lit(0.0), raw_score)), 2),
+    )
 
 
-def compute_all_gold_tables_pandas(
-    pdf_emiten: pd.DataFrame,
-    pdf_investor: pd.DataFrame,
-    pdf_indeks: pd.DataFrame,
-    pdf_harga: pd.DataFrame,
-    pdf_transaksi: pd.DataFrame,
+def build_cube_transaksi(
+    tx: DataFrame,
+    emiten: DataFrame,
+    investor: DataFrame,
     computed_at: datetime,
-) -> dict[str, pd.DataFrame]:
-    """Menghitung seluruh 5 tabel Gold secara deterministik dengan Pandas & NumPy."""
+) -> DataFrame:
+    """
+    [R2.1] Multi-dimensional OLAP Cube atas transaksi FILLED menggunakan `.cube()`.
+    Dimensi analisis: (`sector`, `risk_profile`, `pulau`, `tahun_bulan`).
+    """
+    inv_geo = ensure_pulau_spark(investor).select(
+        F.col("investor_id").alias("_inv_id"),
+        "risk_profile",
+        "pulau",
+    )
+    emiten_sec = emiten.select(
+        F.col("ticker").alias("_ticker"),
+        "sector",
+    )
 
-    # 1. Return harian emiten & IHSG
-    df_h = pdf_harga.sort_values(["ticker", "date"]).copy()
-    df_h["daily_return"] = df_h.groupby("ticker")["close"].pct_change()
-
-    df_idx = pdf_indeks.sort_values("date").copy()
-    df_idx["ihsg_return"] = df_idx["close_value"].pct_change()
-
-    tx_valid = pdf_transaksi[pdf_transaksi["status"] == "FILLED"].copy() if "status" in pdf_transaksi.columns else pdf_transaksi.copy()
-    tx_valid["nilai_tx"] = tx_valid["lot"] * 100.0 * tx_valid["harga"]
-
-    tx_emiten_agg = (
-        tx_valid.groupby("kode", as_index=False)
-        .agg(
-            total_lot_diperdagangkan=("lot", "sum"),
-            total_nilai_transaksi=("nilai_tx", "sum"),
+    tx_prep = tx
+    if "nilai_tx" not in tx_prep.columns:
+        tx_prep = tx_prep.withColumn(
+            "nilai_tx",
+            F.col("lot").cast("double") * F.lit(LOT_SIZE) * F.col("harga").cast("double"),
         )
-        .rename(columns={"kode": "ticker"})
-    )
+    if "fee" not in tx_prep.columns:
+        tx_prep = tx_prep.withColumn("fee", F.lit(0.0))
 
-    emiten_rows = []
-    for ticker, grp in df_h.groupby("ticker"):
-        grp = grp.sort_values("date")
-        rets = grp["daily_return"].dropna().to_numpy(dtype=float)
-        closes = grp["close"].to_numpy(dtype=float)
-
-        harga_terakhir = float(closes[-1]) if len(closes) > 0 else 0.0
-        return_1d = float(rets[-1] * 100.0) if len(rets) > 0 else 0.0
-        return_total = float(((closes[-1] / closes[0]) - 1.0) * 100.0) if len(closes) > 1 and closes[0] > 0 else 0.0
-
-        if len(rets) >= 2:
-            vol_daily = float(np.std(rets, ddof=1))
-            vol_annual = vol_daily * math.sqrt(TRADING_DAYS_PER_YEAR) * 100.0
-            mean_annual = float(np.mean(rets)) * TRADING_DAYS_PER_YEAR
-            sharpe = (mean_annual - RISK_FREE_RATE_ANNUAL) / (vol_daily * math.sqrt(TRADING_DAYS_PER_YEAR)) if vol_daily > 0 else 0.0
-
-            q05 = float(np.percentile(rets, 5))
-            tail_losses = rets[rets <= q05]
-            var_95 = max(0.0, -q05 * 100.0)
-            cvar_95 = max(var_95, -float(np.mean(tail_losses)) * 100.0) if len(tail_losses) > 0 else var_95
-
-            merged_ihsg = pd.merge(grp[["date", "daily_return"]], df_idx[["date", "ihsg_return"]], on="date").dropna()
-            if len(merged_ihsg) >= 2 and np.var(merged_ihsg["ihsg_return"]) > 0:
-                cov_m = np.cov(merged_ihsg["daily_return"], merged_ihsg["ihsg_return"])[0, 1]
-                beta_ihsg = float(cov_m / np.var(merged_ihsg["ihsg_return"], ddof=1))
-            else:
-                beta_ihsg = 1.0
-        else:
-            vol_annual, sharpe, var_95, cvar_95, beta_ihsg = 0.0, 0.0, 0.0, 0.0, 1.0
-
-        emiten_rows.append({
-            "ticker": ticker,
-            "harga_terakhir": round(harga_terakhir, 2),
-            "return_1d_persen": round(return_1d, 4),
-            "return_total_persen": round(return_total, 4),
-            "volatilitas_tahunan": round(vol_annual, 4),
-            "var_95_harian": round(var_95, 4),
-            "cvar_95_harian": round(cvar_95, 4),
-            "sharpe_ratio": round(sharpe, 4),
-            "beta_ihsg": round(beta_ihsg, 4),
-        })
-
-    gold_emiten = (
-        pdf_emiten[["ticker", "company_name", "sector"]]
-        .merge(pd.DataFrame(emiten_rows), on="ticker", how="left")
-        .merge(tx_emiten_agg, on="ticker", how="left")
-    )
-    gold_emiten["total_lot_diperdagangkan"] = gold_emiten["total_lot_diperdagangkan"].fillna(0).astype("int64")
-    gold_emiten["total_nilai_transaksi"] = gold_emiten["total_nilai_transaksi"].fillna(0.0).round(2)
-    gold_emiten["_computed_at"] = computed_at
-
-    # 2. Matriks Korelasi & Kovarians
-    pivot_ret = df_h.pivot(index="date", columns="ticker", values="daily_return").dropna(how="all")
-    corr_matrix = pivot_ret.corr().fillna(0.0)
-    cov_matrix = pivot_ret.cov().fillna(0.0)
-    sector_map = dict(zip(pdf_emiten["ticker"], pdf_emiten["sector"]))
-    tickers = sorted(corr_matrix.columns.tolist())
-
-    corr_rows = []
-    for t_a in tickers:
-        for t_b in tickers:
-            corr_rows.append({
-                "ticker_a": t_a,
-                "ticker_b": t_b,
-                "sector_a": sector_map.get(t_a, "Lainnya"),
-                "sector_b": sector_map.get(t_b, "Lainnya"),
-                "korelasi_pearson": round(float(np.clip(corr_matrix.loc[t_a, t_b], -1.0, 1.0)), 6),
-                "kovarians_harian": round(float(cov_matrix.loc[t_a, t_b]), 8),
-                "_computed_at": computed_at,
-            })
-    gold_corr = pd.DataFrame(corr_rows)
-
-    # 3. Ringkasan Portofolio & Skor RC-PTRS per Investor
-    pdf_inv = ensure_pulau_pandas(pdf_investor)
-    latest_prices = dict(zip(gold_emiten["ticker"], gold_emiten["harga_terakhir"]))
-
-    holdings_rows = []
-    for (inv_id, ticker), grp in tx_valid.groupby(["id_investor", "kode"]):
-        buys = grp[grp["sisi"].str.upper() == "BUY"]
-        sells = grp[grp["sisi"].str.upper() == "SELL"]
-
-        net_lot = max(0.0, float(buys["lot"].sum()) - float(sells["lot"].sum()))
-        cost_buy = float((buys["lot"] * 100.0 * buys["harga"] + buys["fee"]).sum())
-        proceeds_sell = float((sells["lot"] * 100.0 * sells["harga"] - sells["fee"]).sum())
-        net_cost = max(0.0, cost_buy - proceeds_sell)
-
-        if net_lot > 0:
-            holdings_rows.append({
-                "investor_id": inv_id,
-                "ticker": ticker,
-                "modal": net_cost,
-                "nilai_pasar": net_lot * 100.0 * float(latest_prices.get(ticker, 0.0)),
-            })
-
-    pdf_hold = pd.DataFrame(holdings_rows)
-    summary_rows = []
-
-    for _, inv in pdf_inv.iterrows():
-        inv_id = inv["investor_id"]
-        inv_h = pdf_hold[pdf_hold["investor_id"] == inv_id] if not pdf_hold.empty else pd.DataFrame()
-
-        if inv_h.empty or inv_h["nilai_pasar"].sum() <= 0:
-            summary_rows.append({
-                "investor_id": inv_id,
-                "risk_profile": inv["risk_profile"],
-                "provinsi": inv["provinsi"],
-                "pulau": inv["pulau"],
-                "total_nilai_portofolio": 0.0,
-                "total_modal_investasi": 0.0,
-                "unrealized_pnl": 0.0,
-                "return_persen": 0.0,
-                "jumlah_emiten": 0,
-                "var_95_harian": 0.0,
-                "cvar_95_harian": 0.0,
-                "volatilitas_tahunan": 0.0,
-                "sharpe_ratio": 0.0,
-                "max_drawdown": 0.0,
-                "regime_adjusted_risk_score": 0.0,
-                "_computed_at": computed_at,
-            })
-            continue
-
-        total_val = float(inv_h["nilai_pasar"].sum())
-        total_modal = float(inv_h["modal"].sum())
-        pnl = total_val - total_modal
-        ret_pct = ((total_val / total_modal) - 1.0) * 100.0 if total_modal > 0 else 0.0
-
-        tickers_held = inv_h["ticker"].tolist()
-        weights = (inv_h["nilai_pasar"] / total_val).to_numpy(dtype=float)
-
-        avail_tickers = [t for t in tickers_held if t in pivot_ret.columns]
-        if avail_tickers:
-            w_map = dict(zip(tickers_held, weights))
-            w_vec = np.array([w_map[t] for t in avail_tickers], dtype=float)
-            w_vec = w_vec / np.sum(w_vec)
-            port_rets = pivot_ret[avail_tickers].fillna(0.0).to_numpy(dtype=float) @ w_vec
-        else:
-            port_rets = np.zeros(10, dtype=float)
-
-        if len(port_rets) >= 2:
-            vol_daily = float(np.std(port_rets, ddof=1))
-            vol_annual = vol_daily * math.sqrt(TRADING_DAYS_PER_YEAR) * 100.0
-            mean_annual = float(np.mean(port_rets)) * TRADING_DAYS_PER_YEAR
-            sharpe = (mean_annual - RISK_FREE_RATE_ANNUAL) / (vol_daily * math.sqrt(TRADING_DAYS_PER_YEAR)) if vol_daily > 0 else 0.0
-
-            q05 = float(np.percentile(port_rets, 5))
-            tail = port_rets[port_rets <= q05]
-            var_95 = max(0.0, -q05 * 100.0)
-            cvar_95 = max(var_95, -float(np.mean(tail)) * 100.0) if len(tail) > 0 else var_95
-
-            cum_curve = np.cumprod(1.0 + port_rets)
-            running_max = np.maximum.accumulate(cum_curve)
-            max_dd = abs(float(np.min((cum_curve - running_max) / running_max))) * 100.0
-        else:
-            vol_annual, sharpe, var_95, cvar_95, max_dd = 0.0, 0.0, 0.0, 0.0, 0.0
-
-        rc_ptrs = compute_rc_ptrs(port_rets, weights, tickers_held, corr_matrix, cvar_95)
-
-        summary_rows.append({
-            "investor_id": inv_id,
-            "risk_profile": inv["risk_profile"],
-            "provinsi": inv["provinsi"],
-            "pulau": inv["pulau"],
-            "total_nilai_portofolio": round(total_val, 2),
-            "total_modal_investasi": round(total_modal, 2),
-            "unrealized_pnl": round(pnl, 2),
-            "return_persen": round(ret_pct, 4),
-            "jumlah_emiten": int(len(tickers_held)),
-            "var_95_harian": round(var_95, 4),
-            "cvar_95_harian": round(cvar_95, 4),
-            "volatilitas_tahunan": round(vol_annual, 4),
-            "sharpe_ratio": round(sharpe, 4),
-            "max_drawdown": round(max_dd, 4),
-            "regime_adjusted_risk_score": rc_ptrs,
-            "_computed_at": computed_at,
-        })
-
-    gold_portfolio = pd.DataFrame(summary_rows)
-
-    # 4. Rollup Wilayah Hierarkis (NASIONAL -> PULAU -> PROVINSI -> PROVINSI_PROFIL)
-    tx_inv = (
-        tx_valid.groupby("id_investor", as_index=False)["nilai_tx"]
-        .sum()
-        .rename(columns={"id_investor": "investor_id", "nilai_tx": "nilai_tx_investor"})
-    )
-    df_base = gold_portfolio.merge(tx_inv, on="investor_id", how="left")
-    df_base["nilai_tx_investor"] = df_base["nilai_tx_investor"].fillna(0.0)
-
-    rollup_levels = [
-        ("NASIONAL", []),
-        ("PULAU", ["pulau"]),
-        ("PROVINSI", ["pulau", "provinsi"]),
-        ("PROVINSI_PROFIL", ["pulau", "provinsi", "risk_profile"]),
-    ]
-    rollup_frames = []
-    for level_name, group_cols in rollup_levels:
-        if not group_cols:
-            agg_df = pd.DataFrame([{
-                "level_agregasi": level_name,
-                "pulau": None,
-                "provinsi": None,
-                "risk_profile": None,
-                "jumlah_investor": int(df_base["investor_id"].count()),
-                "total_nilai_transaksi": round(float(df_base["nilai_tx_investor"].sum()), 2),
-                "rata_rata_portofolio": round(float(df_base["total_nilai_portofolio"].mean()), 2),
-                "rata_rata_var_95": round(float(df_base["var_95_harian"].mean()), 4),
-                "rata_rata_risk_score": round(float(df_base["regime_adjusted_risk_score"].mean()), 2),
-                "_computed_at": computed_at,
-            }])
-        else:
-            agg_df = (
-                df_base.groupby(group_cols, as_index=False)
-                .agg(
-                    jumlah_investor=("investor_id", "count"),
-                    total_nilai_transaksi=("nilai_tx_investor", "sum"),
-                    rata_rata_portofolio=("total_nilai_portofolio", "mean"),
-                    rata_rata_var_95=("var_95_harian", "mean"),
-                    rata_rata_risk_score=("regime_adjusted_risk_score", "mean"),
-                )
-            )
-            agg_df["level_agregasi"] = level_name
-            for col in ["pulau", "provinsi", "risk_profile"]:
-                if col not in agg_df.columns:
-                    agg_df[col] = None
-            agg_df["total_nilai_transaksi"] = agg_df["total_nilai_transaksi"].round(2)
-            agg_df["rata_rata_portofolio"] = agg_df["rata_rata_portofolio"].round(2)
-            agg_df["rata_rata_var_95"] = agg_df["rata_rata_var_95"].round(4)
-            agg_df["rata_rata_risk_score"] = agg_df["rata_rata_risk_score"].round(2)
-            agg_df["_computed_at"] = computed_at
-        rollup_frames.append(agg_df)
-
-    gold_rollup = pd.concat(rollup_frames, ignore_index=True)[
-        [
-            "level_agregasi", "pulau", "provinsi", "risk_profile",
-            "jumlah_investor", "total_nilai_transaksi", "rata_rata_portofolio",
-            "rata_rata_var_95", "rata_rata_risk_score", "_computed_at",
-        ]
-    ]
-
-    # 5. Alokasi & Kinerja per Sektor
-    total_market_tx = float(gold_emiten["total_nilai_transaksi"].sum()) or 1.0
-    gold_sector = (
-        gold_emiten.groupby("sector", as_index=False)
-        .agg(
-            jumlah_emiten=("ticker", "count"),
-            total_nilai_transaksi=("total_nilai_transaksi", "sum"),
-            rata_rata_return_persen=("return_total_persen", "mean"),
-            rata_rata_volatilitas=("volatilitas_tahunan", "mean"),
+    if "waktu_order" in tx_prep.columns:
+        tx_prep = tx_prep.withColumn(
+            "tahun_bulan",
+            F.date_format(F.col("waktu_order").cast("timestamp"), "yyyy-MM"),
         )
-        .sort_values("total_nilai_transaksi", ascending=False)
+    elif "year" in tx_prep.columns and "month" in tx_prep.columns:
+        tx_prep = tx_prep.withColumn(
+            "tahun_bulan",
+            F.format_string("%04d-%02d", F.col("year").cast("int"), F.col("month").cast("int")),
+        )
+    else:
+        tx_prep = tx_prep.withColumn("tahun_bulan", F.lit("ALL"))
+
+    enriched = (
+        tx_prep.join(emiten_sec, tx_prep["kode"] == emiten_sec["_ticker"], "left")
+        .join(inv_geo, tx_prep["id_investor"] == inv_geo["_inv_id"], "left")
+        .fillna({
+            "sector": "Lainnya",
+            "risk_profile": "Moderat",
+            "pulau": "Lainnya",
+            "tahun_bulan": "ALL",
+            "fee": 0.0,
+        })
     )
-    gold_sector["total_nilai_transaksi"] = gold_sector["total_nilai_transaksi"].round(2)
-    gold_sector["porsi_transaksi_persen"] = ((gold_sector["total_nilai_transaksi"] / total_market_tx) * 100.0).round(4)
-    gold_sector["rata_rata_return_persen"] = gold_sector["rata_rata_return_persen"].round(4)
-    gold_sector["rata_rata_volatilitas"] = gold_sector["rata_rata_volatilitas"].round(4)
-    gold_sector["_computed_at"] = computed_at
-    gold_sector = gold_sector[
-        [
-            "sector", "jumlah_emiten", "total_nilai_transaksi",
-            "porsi_transaksi_persen", "rata_rata_return_persen",
-            "rata_rata_volatilitas", "_computed_at",
-        ]
+
+    cube_df = (
+        enriched.cube("sector", "risk_profile", "pulau", "tahun_bulan")
+        .agg(
+            F.grouping_id("sector", "risk_profile", "pulau", "tahun_bulan").alias("cube_grouping_id"),
+            F.count("*").alias("jumlah_transaksi"),
+            F.countDistinct("id_investor").alias("jumlah_investor_aktif"),
+            F.sum("lot").cast("bigint").alias("total_lot"),
+            F.round(F.sum("nilai_tx"), 2).alias("total_nilai_transaksi"),
+            F.round(F.avg("nilai_tx"), 2).alias("rata_rata_nilai_transaksi"),
+            F.round(F.sum("fee"), 2).alias("total_fee_broker"),
+        )
+        .withColumn("_computed_at", F.lit(computed_at).cast("timestamp"))
+        .select(
+            "cube_grouping_id",
+            "sector",
+            "risk_profile",
+            "pulau",
+            "tahun_bulan",
+            "jumlah_transaksi",
+            "jumlah_investor_aktif",
+            "total_lot",
+            "total_nilai_transaksi",
+            "rata_rata_nilai_transaksi",
+            "total_fee_broker",
+            "_computed_at",
+        )
+    )
+    return cube_df
+
+
+def build_hki_benchmark(
+    gold_portfolio: DataFrame,
+    computed_at: datetime,
+) -> DataFrame:
+    """
+    [R2.3] Evaluasi empiris komparatif metode orisinal RC-PTRS vs baseline VaR 95%
+    per profil risiko investor (`Konservatif`, `Moderat`, `Agresif`), termasuk
+    deteksi anomali `risk_profile_mismatch` (investor konservatif dengan skor RC-PTRS >= 50).
+    """
+    classified = gold_portfolio.withColumn(
+        "kategori_rc_ptrs",
+        F.when(F.col("regime_adjusted_risk_score") >= 75.0, F.lit("Ekstrem"))
+        .when(F.col("regime_adjusted_risk_score") >= 50.0, F.lit("Tinggi"))
+        .when(F.col("regime_adjusted_risk_score") >= 25.0, F.lit("Moderat"))
+        .otherwise(F.lit("Rendah")),
+    ).withColumn(
+        "_is_mismatch",
+        F.when(
+            (F.lower(F.col("risk_profile")) == "konservatif")
+            & (F.col("regime_adjusted_risk_score") >= 50.0),
+            F.lit(1),
+        ).otherwise(F.lit(0)),
+    )
+
+    benchmark_df = (
+        classified.groupBy("risk_profile")
+        .agg(
+            F.count("investor_id").alias("jumlah_investor"),
+            F.round(F.avg("var_95_harian"), 4).alias("baseline_rata_var_95"),
+            F.round(F.avg("cvar_95_harian"), 4).alias("rata_cvar_95"),
+            F.round(F.avg("volatilitas_tahunan"), 4).alias("baseline_rata_volatilitas"),
+            F.round(F.avg("regime_adjusted_risk_score"), 2).alias("rata_skor_rc_ptrs"),
+            F.round(F.stddev_samp("regime_adjusted_risk_score"), 2).alias("std_skor_rc_ptrs"),
+            F.round(F.min("regime_adjusted_risk_score"), 2).alias("min_skor_rc_ptrs"),
+            F.round(F.max("regime_adjusted_risk_score"), 2).alias("max_skor_rc_ptrs"),
+            F.sum(F.when(F.col("kategori_rc_ptrs").isin("Tinggi", "Ekstrem"), 1).otherwise(0)).alias(
+                "jumlah_risiko_tinggi_ekstrem"
+            ),
+            F.sum("_is_mismatch").alias("jumlah_profile_mismatch"),
+        )
+        .withColumn(
+            "persen_profile_mismatch",
+            F.round(
+                F.when(
+                    F.col("jumlah_investor") > 0,
+                    (F.col("jumlah_profile_mismatch") / F.col("jumlah_investor")) * 100.0,
+                ).otherwise(0.0),
+                2,
+            ),
+        )
+        .withColumn("_computed_at", F.lit(computed_at).cast("timestamp"))
+        .orderBy("risk_profile")
+    )
+    return benchmark_df
+
+
+def build_gold_metadata(
+    spark: SparkSession,
+    table_stats: list[tuple[str, int, int, str]],
+    computed_at: datetime,
+) -> DataFrame:
+    """
+    [R2.1] Tabel audit & tata kelola lapisan Gold (`gold_metadata`).
+    `table_stats`: list of `(table_name, row_count, column_count, description)`.
+    """
+    rows = [
+        (
+            t_name,
+            int(r_cnt),
+            int(c_cnt),
+            desc,
+            "pyspark_native_r2",
+            computed_at,
+        )
+        for t_name, r_cnt, c_cnt, desc in table_stats
     ]
+    schema = (
+        "table_name STRING, row_count BIGINT, column_count INT, "
+        "description STRING, pipeline_engine STRING, _computed_at TIMESTAMP"
+    )
+    return spark.createDataFrame(rows, schema=schema)
+
+
+def run_supplementary_gold_analytics(
+    spark: SparkSession,
+    silver_dir: Path = SILVER_DIR,
+    gold_dir: Path = GOLD_DIR,
+) -> dict:
+    """
+    Menjalankan modul analitik pelengkap Developer 2 (R2.1 - R2.3) berbasis 100% Native PySpark
+    atas Silver & Gold Parquet yang telah terbentuk, lalu menulis:
+    - `gold_cube_transaksi`
+    - `gold_hki_benchmark`
+    - `gold_metadata`
+    """
+    started_at = datetime.now()
+    gold_dir = Path(gold_dir)
+    silver_dir = Path(silver_dir)
+    gold_dir.mkdir(parents=True, exist_ok=True)
+
+    emiten = spark.read.parquet(str(silver_dir / "silver_emiten"))
+    investor = spark.read.parquet(str(silver_dir / "silver_investor"))
+    transaksi = spark.read.parquet(str(silver_dir / "silver_transaksi"))
+    gold_portfolio = spark.read.parquet(str(gold_dir / "gold_portfolio_summary"))
+
+    tx_filled = (
+        transaksi.filter(F.upper(F.col("status")) == "FILLED")
+        .withColumn("lot", F.col("lot").cast("double"))
+        .withColumn("harga", F.col("harga").cast("double"))
+        .withColumn("fee", F.coalesce(F.col("fee").cast("double"), F.lit(0.0)))
+        .withColumn("nilai_tx", F.col("lot") * F.lit(LOT_SIZE) * F.col("harga"))
+    )
+
+    gold_cube = build_cube_transaksi(tx_filled, emiten, investor, started_at)
+    gold_benchmark = build_hki_benchmark(gold_portfolio, started_at)
+
+    supp_tables: dict[str, tuple[DataFrame, str]] = {
+        "gold_cube_transaksi": (
+            gold_cube,
+            "OLAP multi-dimensional cube transaksi (sector x risk_profile x pulau x tahun_bulan)",
+        ),
+        "gold_hki_benchmark": (
+            gold_benchmark,
+            "Evaluasi komparatif metode orisinal RC-PTRS terhadap baseline VaR 95% klasik",
+        ),
+    }
+
+    written_counts: dict[str, int] = {}
+    for t_name, (df_out, _) in supp_tables.items():
+        out_path = gold_dir / t_name
+        df_out.write.mode("overwrite").parquet(str(out_path))
+        cnt = spark.read.parquet(str(out_path)).count()
+        written_counts[t_name] = cnt
+        print(f"[OK] {t_name:28} -> {cnt:>10,} rows", flush=True)
+
+    # Kumpulkan statistik seluruh tabel Gold (utama + pelengkap) untuk `gold_metadata`
+    descriptions = {
+        "gold_portfolio_summary": "Ringkasan nilai portofolio, VaR/CVaR 95%, Sharpe, MDD, dan skor RC-PTRS per investor",
+        "gold_emiten_metrics": "Metrik kinerja & risiko 120 emiten (return, volatilitas, VaR/CVaR, Beta IHSG)",
+        "gold_correlation_matrix": "Matriks korelasi Pearson & kovarians harian antar-emiten",
+        "gold_rollup_wilayah": "Agregasi hierarkis rollup wilayah (Nasional -> Pulau -> Provinsi -> Profil Risiko)",
+        "gold_sector_allocation": "Distribusi transaksi, bobot sektor, return, dan volatilitas per sektor",
+        "gold_cube_transaksi": supp_tables["gold_cube_transaksi"][1],
+        "gold_hki_benchmark": supp_tables["gold_hki_benchmark"][1],
+    }
+
+    meta_stats: list[tuple[str, int, int, str]] = []
+    for t_name, desc in descriptions.items():
+        t_path = gold_dir / t_name
+        if t_path.exists() and any(t_path.glob("*.parquet")):
+            t_df = spark.read.parquet(str(t_path))
+            meta_stats.append((t_name, t_df.count(), len(t_df.columns), desc))
+
+    meta_stats.append(
+        (
+            "gold_metadata",
+            len(meta_stats) + 1,
+            6,
+            "Metadata audit lineage, jumlah baris, dan skema seluruh tabel lapisan Gold",
+        )
+    )
+
+    gold_meta = build_gold_metadata(spark, meta_stats, started_at)
+    meta_path = gold_dir / "gold_metadata"
+    gold_meta.write.mode("overwrite").parquet(str(meta_path))
+    meta_cnt = spark.read.parquet(str(meta_path)).count()
+    written_counts["gold_metadata"] = meta_cnt
+    print(f"[OK] {'gold_metadata':28} -> {meta_cnt:>10,} rows", flush=True)
 
     return {
-        "gold_emiten_metrics": gold_emiten,
-        "gold_correlation_matrix": gold_corr,
-        "gold_portfolio_summary": gold_portfolio,
-        "gold_rollup_wilayah": gold_rollup,
-        "gold_sector_allocation": gold_sector,
+        "engine": "pyspark_native",
+        "computed_at": started_at.isoformat(),
+        "tables": written_counts,
     }
 
 
-def run_gold_pipeline(source_mode: str = "fixture", engine: str = "local") -> dict:
-    started_at = datetime.now()
+def main(source_mode: str = "silver") -> dict:
     silver_base = resolve_silver_dir(source_mode)
-    GOLD_DIR.mkdir(parents=True, exist_ok=True)
-
-    print("=" * 65)
-    print(f"GOLD ANALYTICS PIPELINE | SOURCE: {source_mode.upper()} | ENGINE: {engine.upper()}")
-    print(f"Input Silver : {silver_base}")
-    print(f"Output Gold  : {GOLD_DIR}")
-    print("=" * 65)
-
-    def read_parquet_local(name: str) -> pd.DataFrame:
-        p = silver_base / f"silver_{name}"
-        if not p.exists():
-            raise FileNotFoundError(f"Tabel Silver tidak ditemukan: {p}")
-        return pd.read_parquet(p)
-
-    if engine == "local":
-        pdf_emiten = read_parquet_local("emiten")
-        pdf_investor = read_parquet_local("investor")
-        pdf_indeks = read_parquet_local("indeks_harian")
-        pdf_harga = read_parquet_local("harga_harian")
-        pdf_transaksi = read_parquet_local("transaksi")
-
-        outputs = compute_all_gold_tables_pandas(
-            pdf_emiten, pdf_investor, pdf_indeks, pdf_harga, pdf_transaksi, started_at
-        )
-
-        summary_report = {
-            "source_mode": source_mode,
-            "engine": engine,
-            "computed_at": started_at.isoformat(),
-            "tables": {},
-        }
-
-        for table_name, df_out in outputs.items():
-            out_dir = GOLD_DIR / table_name
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for old_file in out_dir.glob("*.parquet"):
-                old_file.unlink()
-            out_file = out_dir / "part-00000.parquet"
-            df_out.to_parquet(out_file, index=False)
-            row_cnt = len(df_out)
-            summary_report["tables"][table_name] = {
-                "rows": row_cnt,
-                "path": str(out_dir),
-            }
-            print(f"[OK] {table_name:26} -> {row_cnt:>6,} baris")
-
-    elif engine == "spark":
-        from pyspark.sql import SparkSession
-
-        spark = (
-            SparkSession.builder
-            .appName(SPARK_CONFIG["app_name"] + "-Gold")
-            .master(SPARK_CONFIG["master"])
-            .config("spark.sql.shuffle.partitions", str(SPARK_CONFIG["shuffle_partitions"]))
-            .config("spark.default.parallelism", str(SPARK_CONFIG["default_parallelism"]))
-            .config("spark.sql.adaptive.enabled", str(SPARK_CONFIG["adaptive_enabled"]).lower())
-            .getOrCreate()
-        )
-        spark.sparkContext.setLogLevel("WARN")
-        try:
-            pdf_emiten = spark.read.parquet(str(silver_base / "silver_emiten")).toPandas()
-            pdf_investor = spark.read.parquet(str(silver_base / "silver_investor")).toPandas()
-            pdf_indeks = spark.read.parquet(str(silver_base / "silver_indeks_harian")).toPandas()
-            pdf_harga = spark.read.parquet(str(silver_base / "silver_harga_harian")).toPandas()
-            pdf_transaksi = spark.read.parquet(str(silver_base / "silver_transaksi")).toPandas()
-
-            outputs = compute_all_gold_tables_pandas(
-                pdf_emiten, pdf_investor, pdf_indeks, pdf_harga, pdf_transaksi, started_at
-            )
-
-            summary_report = {
-                "source_mode": source_mode,
-                "engine": engine,
-                "computed_at": started_at.isoformat(),
-                "tables": {},
-            }
-            for table_name, pdf_out in outputs.items():
-                out_dir = GOLD_DIR / table_name
-                spark_df = spark.createDataFrame(pdf_out)
-                spark_df.coalesce(1).write.mode("overwrite").parquet(str(out_dir))
-                row_cnt = len(pdf_out)
-                summary_report["tables"][table_name] = {
-                    "rows": row_cnt,
-                    "path": str(out_dir),
-                }
-                print(f"[OK] {table_name:26} -> {row_cnt:>6,} baris")
-        finally:
-            spark.stop()
-    else:
-        raise ValueError(f"Engine tidak dikenal: {engine}")
-
-    report_path = GOLD_DIR / "gold_pipeline_report.json"
-    report_path.write_text(json.dumps(summary_report, indent=4), encoding="utf-8")
-
-    elapsed = (datetime.now() - started_at).total_seconds()
-    print(f"\nGold pipeline selesai dalam {elapsed:.2f} detik.")
-    return summary_report
+    spark = (
+        SparkSession.builder
+        .appName(SPARK_CONFIG["app_name"] + "-GoldAnalytics-R2")
+        .master(SPARK_CONFIG["master"])
+        .config("spark.driver.memory", "3g")
+        .config("spark.executor.memory", "3g")
+        .config("spark.sql.shuffle.partitions", "16")
+        .config("spark.default.parallelism", "4")
+        .config("spark.sql.adaptive.enabled", "true")
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("WARN")
+    try:
+        report = run_supplementary_gold_analytics(spark, silver_dir=silver_base, gold_dir=GOLD_DIR)
+        report_path = GOLD_DIR / "gold_analytics_r2_report.json"
+        report_path.write_text(json.dumps(report, indent=4), encoding="utf-8")
+        return report
+    finally:
+        spark.stop()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Jalankan Gold Layer Analytics Pipeline.")
+    parser = argparse.ArgumentParser(description="Jalankan Analitik Pelengkap Gold R2 (100% Native PySpark).")
     parser.add_argument(
         "--source",
         choices=["fixture", "silver"],
-        default="fixture",
-        help="Sumber data Silver: 'fixture' (data/fixtures/silver) atau 'silver' (data/silver).",
-    )
-    parser.add_argument(
-        "--engine",
-        choices=["local", "spark"],
-        default="local",
-        help="Engine eksekusi: 'local' (Pandas/PyArrow) atau 'spark' (PySpark).",
+        default="silver",
+        help="Sumber data Silver: 'silver' atau 'fixture'.",
     )
     args = parser.parse_args()
-    run_gold_pipeline(source_mode=args.source, engine=args.engine)
+    main(source_mode=args.source)

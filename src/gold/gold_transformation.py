@@ -16,6 +16,10 @@ from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 
 from config.config import DATA_DIR, SPARK_CONFIG
+from src.analytics.gold_pipeline import run_supplementary_gold_analytics
+from src.storage.gold_writer import export_gold_storage
+from src.analytics.gold_pipeline import run_supplementary_gold_analytics
+from src.storage.gold_writer import export_gold_storage
 
 SILVER_DIR = DATA_DIR / "silver"
 GOLD_DIR = DATA_DIR / "gold"
@@ -789,15 +793,28 @@ def run_gold_transformation() -> dict:
             }
             print(f"[OK] {table_name:28} -> {row_count:>10,} rows")
 
+        print("\n[PROCESSING] R2 Supplementary Analytics (Cube, HKI Benchmark, Metadata)", flush=True)
+        r2_report = run_supplementary_gold_analytics(spark, silver_dir=SILVER_DIR, gold_dir=GOLD_DIR)
+        report["r2_analytics"] = r2_report["tables"]
+
         (GOLD_DIR / "gold_pipeline_report.json").write_text(
             json.dumps(report, indent=4), encoding="utf-8"
         )
         elapsed = (datetime.now() - started_at).total_seconds()
         print("-" * 68)
         print(f"Gold transformation completed in {elapsed:.2f} seconds.")
-        return report
     finally:
         spark.stop()
+
+    print("\n[STORAGE] Exporting Gold tables atomically to dist/gold.duckdb...", flush=True)
+    storage_report = export_gold_storage(gold_dir=GOLD_DIR)
+    report["storage"] = storage_report
+    (GOLD_DIR / "gold_pipeline_report.json").write_text(
+        json.dumps(report, indent=4), encoding="utf-8"
+    )
+    print(f"[STORAGE] DuckDB status  : {storage_report['duckdb']['status']} ({storage_report['duckdb']['duckdb_path']})")
+    print(f"[STORAGE] Postgres status: {storage_report['postgres']['status']}")
+    return report
 
 
 if __name__ == "__main__":
