@@ -42,3 +42,8 @@ data/silver/
 # Logs and outputs
 logs/
 output/
+
+# Generated database and distribution
+dist/
+*.duckdb
+auth.db
