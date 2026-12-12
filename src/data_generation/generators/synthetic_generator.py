@@ -23,6 +23,7 @@ from config.config import get_profile, LANDING_DIR
 
 SEED = 42
 RNG = np.random.default_rng(SEED)
+GEO_RNG = np.random.default_rng(SEED + 1)
 
 SECTORS = [
     "Energy",
@@ -75,10 +76,66 @@ def generate_emiten(total_tickers: int = 120) -> pd.DataFrame:
 # 2. GENERATE INVESTOR
 # =========================================================
 
+# Province-to-island mapping.
+# Uses Indonesia's 38 provinces and the project's six island groups.
+PROVINCE_TO_ISLAND = {
+    # Sumatera (10 provinces)
+    "Aceh": "Sumatera",
+    "Sumatera Utara": "Sumatera",
+    "Sumatera Barat": "Sumatera",
+    "Riau": "Sumatera",
+    "Jambi": "Sumatera",
+    "Sumatera Selatan": "Sumatera",
+    "Bengkulu": "Sumatera",
+    "Lampung": "Sumatera",
+    "Kepulauan Bangka Belitung": "Sumatera",
+    "Kepulauan Riau": "Sumatera",
+
+    # Jawa (6 provinces)
+    "DKI Jakarta": "Jawa",
+    "Jawa Barat": "Jawa",
+    "Jawa Tengah": "Jawa",
+    "DI Yogyakarta": "Jawa",
+    "Jawa Timur": "Jawa",
+    "Banten": "Jawa",
+
+    # Kalimantan (5 provinces)
+    "Kalimantan Barat": "Kalimantan",
+    "Kalimantan Tengah": "Kalimantan",
+    "Kalimantan Selatan": "Kalimantan",
+    "Kalimantan Timur": "Kalimantan",
+    "Kalimantan Utara": "Kalimantan",
+
+    # Sulawesi (6 provinces)
+    "Sulawesi Utara": "Sulawesi",
+    "Gorontalo": "Sulawesi",
+    "Sulawesi Tengah": "Sulawesi",
+    "Sulawesi Barat": "Sulawesi",
+    "Sulawesi Selatan": "Sulawesi",
+    "Sulawesi Tenggara": "Sulawesi",
+
+    # Bali-Nusa Tenggara (3 provinces)
+    "Bali": "Bali-Nusa Tenggara",
+    "Nusa Tenggara Barat": "Bali-Nusa Tenggara",
+    "Nusa Tenggara Timur": "Bali-Nusa Tenggara",
+
+    # Maluku-Papua (8 provinces)
+    "Maluku": "Maluku-Papua",
+    "Maluku Utara": "Maluku-Papua",
+    "Papua": "Maluku-Papua",
+    "Papua Barat": "Maluku-Papua",
+    "Papua Selatan": "Maluku-Papua",
+    "Papua Tengah": "Maluku-Papua",
+    "Papua Pegunungan": "Maluku-Papua",
+    "Papua Barat Daya": "Maluku-Papua",
+}
+
+
 def generate_investor(total_investors: int) -> pd.DataFrame:
-    """Generate synthetic investor master data."""
+    """Generate synthetic investor master data, including province and island."""
 
     risk_profiles = ["Conservative", "Moderate", "Aggressive"]
+    provinces = list(PROVINCE_TO_ISLAND.keys())
 
     records = []
 
@@ -89,7 +146,13 @@ def generate_investor(total_investors: int) -> pd.DataFrame:
         )
     )
 
+    # Assign a province once per investor; derive island from the mapping
+    # so province and island can never contradict each other.
+    investor_provinces = GEO_RNG.choice(provinces, size=total_investors)
+
     for i in range(1, total_investors + 1):
+        province = str(investor_provinces[i - 1])
+
         records.append({
             "investor_id": f"INV{i:07d}",
             "investor_name": f"Investor {i:07d}",
@@ -105,6 +168,8 @@ def generate_investor(total_investors: int) -> pd.DataFrame:
                 float(RNG.uniform(1_000_000, 500_000_000)),
                 2,
             ),
+            "provinsi": province,
+            "pulau": PROVINCE_TO_ISLAND[province],
         })
 
     return pd.DataFrame(records)
