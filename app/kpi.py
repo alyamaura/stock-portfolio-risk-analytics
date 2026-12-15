@@ -7,7 +7,13 @@ import statistics
 import numpy as np
 
 from app.cube import pilih_cube
-from app.skema import DIM_BULAN, KOL_NILAI_TRANSAKSI
+from app.skema import (
+    DIM_BULAN,
+    KOL_NILAI_TRANSAKSI,
+    KOL_GID,
+    KOL_INVESTOR_AKTIF,
+    TABEL_INVESTOR_AKTIF,
+)
 
 
 def periode_sebelumnya(awal, akhir, semua_bulan):
@@ -94,6 +100,120 @@ def kpi_nilai_transaksi(adapter, awal, akhir):
     )
 
     if nilai_sebelumnya == 0:
+        return {
+            "nilai": nilai_sekarang,
+            "sebelumnya": None,
+            "perubahan_pct": None,
+        }
+
+    perubahan_pct = (
+        (nilai_sekarang - nilai_sebelumnya)
+        / nilai_sebelumnya
+        * 100
+    )
+
+    return {
+        "nilai": nilai_sekarang,
+        "sebelumnya": nilai_sebelumnya,
+        "perubahan_pct": perubahan_pct,
+    }
+
+
+def kpi_investor_aktif(adapter, awal, akhir):
+    """
+    Menghitung investor aktif pada akhir periode dan pembandingnya.
+
+    Menggunakan GID 3: bulan dirinci, profil_risiko dan provinsi
+    dirangkum.
+
+    Nilai sekarang menggunakan bulan akhir periode terpilih.
+    Nilai pembanding menggunakan bulan akhir periode sebelumnya
+    dengan panjang yang sama.
+
+    Baris ganda untuk bulan yang sama dianggap tidak valid.
+    """
+
+    if awal > akhir:
+        raise ValueError(
+            "Periode awal tidak boleh melebihi periode akhir."
+        )
+
+    # Ambil data investor aktif pada GID 3.
+    rows = adapter.ambil_tabel(
+        TABEL_INVESTOR_AKTIF,
+        filter={KOL_GID: 3},
+    )
+
+    nilai_per_bulan = {}
+
+    for row in rows:
+        bulan = row.get(DIM_BULAN)
+
+        if bulan is None:
+            raise ValueError(
+                "Data investor aktif GID 3 memiliki bulan kosong."
+            )
+
+        if bulan in nilai_per_bulan:
+            raise ValueError(
+                f"Data investor aktif memiliki lebih dari satu "
+                f"baris untuk bulan {bulan}."
+            )
+
+        nilai = row.get(KOL_INVESTOR_AKTIF)
+
+        if nilai is None:
+            raise ValueError(
+                f"Nilai investor aktif bulan {bulan} tidak tersedia."
+            )
+
+        nilai_per_bulan[bulan] = nilai
+
+    # Kalender bulan berasal dari cube transaksi, bukan tabel
+    # investor aktif. Bulan investor yang hilang tidak boleh
+    # menggeser periode pembanding.
+    rows_cube = pilih_cube(
+        adapter,
+        rinci=(DIM_BULAN,),
+    )
+
+    semua_bulan = [
+        row[DIM_BULAN]
+        for row in rows_cube
+        if row[DIM_BULAN] is not None
+    ]
+
+    if awal not in semua_bulan or akhir not in semua_bulan:
+        raise ValueError(
+            "Bulan awal atau akhir periode tidak tersedia "
+            "pada kalender data Gold."
+        )
+
+    if akhir not in nilai_per_bulan:
+        raise ValueError(
+            f"Data investor aktif untuk bulan akhir {akhir} "
+            "tidak tersedia."
+        )
+
+    nilai_sekarang = nilai_per_bulan[akhir]
+
+    periode_lalu = periode_sebelumnya(
+        awal,
+        akhir,
+        semua_bulan,
+    )
+
+    if periode_lalu is None:
+        return {
+            "nilai": nilai_sekarang,
+            "sebelumnya": None,
+            "perubahan_pct": None,
+        }
+
+    bulan_pembanding = periode_lalu[1]
+    nilai_sebelumnya = nilai_per_bulan.get(bulan_pembanding)
+
+    if nilai_sebelumnya is None or nilai_sebelumnya == 0:
         return {
             "nilai": nilai_sekarang,
             "sebelumnya": None,
