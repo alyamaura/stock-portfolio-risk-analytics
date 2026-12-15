@@ -101,29 +101,15 @@ def tampilkan_galat_data(error, halaman):
 # --------------------------------------------------
 
 @st.cache_resource
-def _get_adapter_cached(
-    path: str,
-    ukuran_file: int,
-    waktu_modifikasi_ns: int,
-):
-    """Membuat adapter baru ketika identitas file database berubah."""
+def _get_adapter_cached(path: str):
+    """Membuat adapter berdasarkan lokasi file Gold."""
     return DuckDBAdapter(path)
 
 
 def get_adapter(path: str):
-    """Mengambil adapter berdasarkan identitas file database."""
+    """Mengambil adapter berdasarkan lokasi file Gold."""
     path_absolut = Path(path).resolve()
-
-    if not path_absolut.is_file():
-        return DuckDBAdapter(path_absolut)
-
-    stat = path_absolut.stat()
-
-    return _get_adapter_cached(
-        str(path_absolut),
-        stat.st_size,
-        stat.st_mtime_ns,
-    )
+    return _get_adapter_cached(str(path_absolut))
 
 
 # --------------------------------------------------
