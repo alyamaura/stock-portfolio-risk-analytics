@@ -329,7 +329,7 @@ def buat_mock(
                 ]
 
                 vol = (
-                    _std(w) * math.sqrt(TRADING_DAYS)
+                    _std(w) * math.sqrt(TRADING_DAYS) * 100
                     if len(w) >= 20 else None
                 )
 
