@@ -1,53 +1,86 @@
-"""Autentikasi dan otorisasi (R3.5) - KERANGKA Progres 1.
+﻿"""Autentikasi dan otorisasi aplikasi R3.5."""
 
-Isi sekarang: require_role(), pengguna_aktif(), dan mode pengembangan.
-Progres 2-4 menambah: login() dengan argon2id, SQLite auth.db (app_users,
-app_roles, audit_log), penguncian akun, timeout sesi, wizard admin pertama.
-Lokasi berkas mengikuti struktur repositori pada soal (app/auth.py).
-"""
 import os
+from datetime import datetime
+from pathlib import Path
 
 import streamlit as st
 
 from app import akses
+from app.auth_store import AuthStore
 
-SESI_TIMEOUT_DETIK = 30 * 60  # timeout sesi 30 menit (diterapkan di Progres 3)
+
+SESI_TIMEOUT_DETIK = 30 * 60
+
+ROOT = Path(__file__).resolve().parent.parent
+AUTH_DB_PATH = ROOT / "auth.db"
 
 
-def pengguna_dev():
-    """Pengguna palsu HANYA untuk pengembangan lokal.
-
-    Aktif bila APP_DEV_MODE=1. Role awal dari APP_DEV_ROLE (default administrator);
-    role dapat diganti langsung lewat pilihan di sidebar (kunci sesi "dev_role").
-    TIDAK boleh aktif di paket rilis. Dihapus setelah login selesai (Progres 2).
-    """
-    if os.environ.get("APP_DEV_MODE") != "1":
-        return None
-    role = os.environ.get("APP_DEV_ROLE") or akses.ADMIN
-    try:
-        pilihan = st.session_state.get("dev_role")
-    except Exception:  # di luar eksekusi Streamlit (mis. pytest)
-        pilihan = None
-    if pilihan in akses.ROLES:
-        role = pilihan
-    if role not in akses.ROLES:
-        return None
-    return {
-        "id": 0,
-        "username": f"dev-{role}",
-        "role": role,
-        "provinsi": os.environ.get("APP_DEV_PROVINSI") or None,
-    }
+def auth_store():
+    """Membuat koneksi pengelola autentikasi."""
+    return AuthStore(AUTH_DB_PATH)
 
 
 def pengguna_aktif():
-    """Pengguna yang sedang login (st.session_state['user']) atau None."""
-    return st.session_state.get("user") or pengguna_dev()
+    """Mengembalikan pengguna yang sedang login jika sesinya masih valid."""
+
+    # Mode development: gunakan role yang dipilih melalui sidebar.
+    dev_user = pengguna_dev()
+
+    if dev_user is not None:
+        role = st.session_state.get("dev_role", dev_user["role"])
+
+        if role not in akses.ROLES:
+            role = dev_user["role"]
+
+        return {**dev_user, "role": role}
+
+    user = st.session_state.get("user")
+
+    if user is None:
+        return None
+
+    waktu_login = st.session_state.get("waktu_login")
+
+    if waktu_login is None or not auth_store().sesi_valid(
+        waktu_login, datetime.now()
+    ):
+        st.session_state.pop("user", None)
+        st.session_state.pop("waktu_login", None)
+        st.session_state["sesi_kedaluwarsa"] = True
+        return None
+
+    return user
+
+
+def logout():
+    """Menghapus informasi sesi pengguna."""
+    st.session_state.pop("user", None)
+    st.session_state.pop("waktu_login", None)
 
 
 def require_role(*role_boleh):
-    """Hentikan halaman bila pengguna belum login atau role tidak berwenang."""
+    """Menghentikan halaman bila pengguna belum login atau tidak berwenang."""
     user = pengguna_aktif()
+
     if user is None or user["role"] not in role_boleh:
         st.error("Anda tidak punya akses ke halaman ini.")
         st.stop()
+
+
+def pengguna_dev():
+    """Mengembalikan pengguna simulasi jika mode development aktif."""
+    if os.getenv("APP_DEV_MODE") != "1":
+        return None
+
+    role = os.getenv("APP_DEV_ROLE", akses.ADMIN)
+
+    if role not in akses.ROLES:
+        return None
+
+    return {
+        "id": 0,
+        "username": "developer",
+        "role": role,
+        "provinsi": None,
+    }

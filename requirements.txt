@@ -9,6 +9,7 @@ pyspark==4.2.0
 # Analytics
 scipy
 duckdb
+argon2-cffi
 
 # Database
 psycopg[binary]
