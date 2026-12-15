@@ -31,3 +31,15 @@ def test_metadata_punya_loaded_at(mock_gold):
     con = duckdb.connect(str(mock_gold), read_only=True)
     cols = {r[0] for r in con.execute("DESCRIBE gold_metadata").fetchall()}
     assert {"table_name", "row_count", "loaded_at"} <= cols
+
+def test_investor_aktif_distinct_tidak_aditif(mock_gold):
+    """gid dengan bulan dirangkum (NULL) bukan jumlah per bulan: investor yang sama dihitung sekali."""
+    con = duckdb.connect(str(mock_gold), read_only=True)
+    # bobot gid investor_aktif: bulan=4, profil_risiko=2, provinsi=1. gid 3 = hanya bulan dirinci; gid 7 = semua dirangkum
+    per_bulan = con.execute(
+        "SELECT SUM(investor_aktif) FROM gold_investor_aktif WHERE gid = 3"
+    ).fetchone()[0]
+    semua = con.execute(
+        "SELECT investor_aktif FROM gold_investor_aktif WHERE gid = 7"
+    ).fetchone()[0]
+    assert semua < per_bulan
