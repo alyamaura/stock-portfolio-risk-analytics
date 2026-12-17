@@ -78,6 +78,30 @@ The system supports two synthetic data generation profiles:
 
 <text-placeholder>Development in progress.</text-placeholder>
 
-## 9. License
+## 9. Local Setup & Gold DuckDB Handoff
+
+### Running PySpark Tests on Windows
+
+Local PySpark Parquet/file operations on Windows require `winutils.exe` and `hadoop.dll`.
+
+1. Place `winutils.exe` and `hadoop.dll` inside `<HADOOP_HOME>\bin\` (e.g. `C:\hadoop\bin\` or `D:\hadoop_home\bin\`).
+2. Set `HADOOP_HOME` to the parent folder (not `bin\`) and prepend `bin` to `PATH` in PowerShell:
+   ```powershell
+   $env:HADOOP_HOME = "<path-to-hadoop-parent-folder>"
+   $env:PATH = "$env:HADOOP_HOME\bin;$env:PATH"
+   ```
+3. (Optional) If default temp paths cause issues with spaces or permissions, point `SPARK_LOCAL_DIRS` or `spark.local.dir` to a simple local folder without spaces (e.g. `C:\spark_temp` or `D:\spark_temp`).
+4. Run the Gold test suite:
+   ```powershell
+   pytest -v tests/test_gold.py
+   ```
+
+Alternatively, run pipelines and tests inside Docker (`docker-compose.yml`) to avoid Windows Hadoop binary setup.
+
+### `dist/gold.duckdb` Artifact
+
+`dist/` and `*.duckdb*` are excluded in `.gitignore`, so `dist/gold.duckdb` (18 Gold tables) is not committed to Git. For Streamlit or QA integration, generate it locally from the Gold pipeline or use the team's shared artifact.
+
+## 10. License
 
 This project is distributed under the MIT License, subject to the repository's existing license terms.
