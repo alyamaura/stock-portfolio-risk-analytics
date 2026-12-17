@@ -72,6 +72,76 @@ TABLES = {
     "dividen": {"key": ["ticker", "cum_date"], "required": ["ticker", "cum_date", "dividend_per_share"]},
 }
 
+# Expected logical types used by the Silver contract. Optional fields are
+# validated when present; required fields are checked separately per table.
+TYPE_RULES = {
+    "emiten": {"ticker": "string", "company_name": "string", "sector": "string",
+               "market_cap": "double", "listing_date": "date"},
+    "investor": {"investor_id": "string", "risk_profile": "string", "age": "int",
+                 "initial_balance": "double"},
+    "indeks_harian": {"index_code": "string", "date": "date", "close_value": "double"},
+    "harga_harian": {"ticker": "string", "date": "date", "open": "double", "high": "double",
+                     "low": "double", "close": "double", "volume": "long"},
+    "harga_intraday": {"ticker": "string", "timestamp": "timestamp", "price": "double", "volume": "long"},
+    "transaksi": {"id_order": "string", "waktu_order": "timestamp", "id_investor": "string",
+                  "kode": "string", "lot": "double", "harga": "double", "sisi": "string"},
+    "dividen": {"ticker": "string", "cum_date": "date", "dividend_per_share": "double"},
+}
+
+
+def validate_required_columns(df, table_name, config):
+    """Fail early with a clear message when a required contract column is absent."""
+    missing = [column for column in config["required"] if column not in df.columns]
+    missing_keys = [column for column in config["key"] if column not in df.columns]
+    missing = sorted(set(missing + missing_keys))
+    if missing:
+        raise ValueError(
+            f"Silver schema validation failed for {table_name}: missing columns {missing}"
+        )
+
+
+def standardize_and_validate_types(df, table_name):
+    """Standardize common string fields and cast known fields to contract types.
+
+    Values that cannot be cast are retained as rejected records via the returned
+    rejection expressions instead of silently disappearing.
+    """
+    type_reasons = []
+    rules = TYPE_RULES.get(table_name, {})
+
+    for column, target_type in rules.items():
+        if column not in df.columns:
+            continue
+
+        original = F.col(column)
+        if target_type == "date":
+            converted = F.to_date(original)
+        elif target_type == "timestamp":
+            converted = F.to_timestamp(original)
+        else:
+            converted = original.cast(target_type)
+
+        invalid_cast = original.isNotNull() & converted.isNull()
+        type_reasons.append(
+            F.when(invalid_cast, F.lit(f"Invalid {target_type} format: {column}"))
+        )
+        df = df.withColumn(column, converted)
+
+    # Normalize identifiers and categorical values for consistent joins/filters.
+    for column in ("ticker", "kode", "index_code", "investor_id", "id_investor", "id_order"):
+        if column in df.columns:
+            df = df.withColumn(column, F.upper(F.trim(F.col(column).cast("string"))))
+
+    for column in ("risk_profile", "sisi"):
+        if column in df.columns:
+            df = df.withColumn(column, F.upper(F.trim(F.col(column).cast("string"))))
+
+    for column in ("company_name", "sector"):
+        if column in df.columns:
+            df = df.withColumn(column, F.trim(F.col(column).cast("string")))
+
+    return df, type_reasons
+
 
 # ============================================================
 # SPARK SESSION
@@ -145,9 +215,13 @@ def transform_table(spark, table_name, config, valid_tickers, valid_investors, h
     LOGGER.info("=" * 60)
     LOGGER.info("Starting table transformation: %s", table_name.upper())
     df = load_bronze(spark, table_name)
+    validate_required_columns(df, table_name, config)
     total_rows = df.count()
     LOGGER.info("Input rows | table=%s | rows=%s", table_name, f"{total_rows:,}")
-    reasons = []
+
+    # Apply contract type checks and standardization before business validation.
+    df, type_reasons = standardize_and_validate_types(df, table_name)
+    reasons = list(type_reasons)
 
     for column in config["required"]:
         missing = F.col(column).isNull() | (F.trim(F.col(column).cast("string")) == "")
@@ -300,6 +374,12 @@ def run_silver_transformation():
         logger.info("Spark session initialized | app=%s", SPARK_CONFIG["app_name"] + "-Silver")
 
         holiday_dates = load_holiday_dates(spark)
+        holiday_validation_status = (
+            "WEEKENDS_AND_BEI_HOLIDAYS" if holiday_dates is not None
+            else "WEEKENDS_ONLY_BEI_CALENDAR_MISSING"
+        )
+        logger.info("Market calendar validation: %s", holiday_validation_status)
+        logger.info("Late-event watermark: DEFERRED (current pipeline uses batch DataFrames)")
         logger.info("Loading registered tickers and investors from Bronze")
         emiten = load_bronze(spark, "emiten")
         investor = load_bronze(spark, "investor")
@@ -326,6 +406,13 @@ def run_silver_transformation():
             "finished_at": datetime.now().isoformat(timespec="seconds"),
             "duration_seconds": round(elapsed, 3),
             "log_file": str(log_path),
+            "contract_checks": {
+                "required_columns": "VALIDATED_BEFORE_TRANSFORMATION",
+                "known_field_types": "CAST_AND_INVALID_VALUES_REJECTED",
+                "string_standardization": "TRIM_AND_UPPERCASE_FOR_IDENTIFIERS_AND_CATEGORIES",
+                "market_calendar": holiday_validation_status,
+                "intraday_watermark": "DEFERRED_UNTIL_STREAMING_PIPELINE_AND_WATERMARK_THRESHOLD_ARE_DEFINED",
+            },
             "tables": reports,
         }
 
