@@ -9,6 +9,9 @@ data/silver/
 
 # Logs and outputs
 logs/
+!qa/review-dev1-zain/logs/
+!qa/review-dev1-zain/logs/*.log
+!qa/review-dev1-zain/logs/**/*.log
 output/
 
 # Environment

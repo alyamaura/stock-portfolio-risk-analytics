@@ -1,0 +1,27 @@
+﻿
+  src\silver\silver_transformation.py:22:        "required": 
+["ticker", "company_name", "sector"],
+  src\silver\silver_transformation.py:23:    },
+  src\silver\silver_transformation.py:24:    "investor": {
+> src\silver\silver_transformation.py:25:        "key": 
+["investor_id"],
+> src\silver\silver_transformation.py:26:        "required": 
+["investor_id", "risk_profile"],
+  src\silver\silver_transformation.py:27:    },
+  src\silver\silver_transformation.py:28:    "indeks_harian": {
+  src\silver\silver_transformation.py:29:        "key": 
+["index_code", "date"],
+  src\silver\silver_transformation.py:30:        "required": 
+["index_code", "date", "close_value"],
+  src\silver\silver_transformation.py:36:    "transaksi": {
+  src\silver\silver_transformation.py:37:        "key": ["id_order"],
+  src\silver\silver_transformation.py:38:        "required": [
+> src\silver\silver_transformation.py:39:            "id_order", 
+"waktu_order", "id_investor",
+  src\silver\silver_transformation.py:40:            "kode", "lot", 
+"harga"
+  src\silver\silver_transformation.py:41:        ],
+  src\silver\silver_transformation.py:42:    },
+  src\silver\silver_transformation.py:43:}
+
+
