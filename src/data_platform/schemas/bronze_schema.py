@@ -67,6 +67,8 @@ INVESTOR_SCHEMA = StructType([
     StructField("risk_profile", StringType(), True),
     StructField("registration_date", DateType(), True),
     StructField("initial_balance", DoubleType(), True),
+    StructField("provinsi", StringType(), True),
+    StructField("pulau", StringType(), True),
 ])
 
 
