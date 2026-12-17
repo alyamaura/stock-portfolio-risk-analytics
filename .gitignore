@@ -12,6 +12,9 @@ logs/
 !qa/review-dev1-zain/logs/
 !qa/review-dev1-zain/logs/*.log
 !qa/review-dev1-zain/logs/**/*.log
+!qa/review-dev2-luthfi/logs/
+!qa/review-dev2-luthfi/logs/*.log
+!qa/review-dev2-luthfi/logs/**/*.log
 output/
 
 # Environment
