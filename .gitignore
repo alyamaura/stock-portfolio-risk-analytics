@@ -1,3 +1,4 @@
+
 # Python cache
 __pycache__/
 *.py[cod]
@@ -7,23 +8,22 @@ data/landing/generated/
 data/bronze/
 data/silver/
 
+# Gold output and staging
+data/gold/
+
 # Logs and outputs
 logs/
 output/
+gold_error.log
+gold_run.log
 
 # Environment
 .env
 .venv/
 venv/
 
-# Spark / Gold generated outputs
-# Gold output and staging
-data/gold/
-
-# Execution logs
-gold_error.log
-gold_run.log
-
-# Python cache
-__pycache__/
-*.py[cod]
+# DuckDB distribution & PyTest coverage
+dist/
+*.duckdb*
+.coverage
+htmlcov/
