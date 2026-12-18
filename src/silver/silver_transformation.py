@@ -60,7 +60,7 @@ LOGGER = logging.getLogger("data_engineering.silver")
 # ============================================================
 # CONFIGURATION
 # ============================================================
-HOLIDAY_FILE = PROJECT_ROOT / "data" / "reference" / "bei_holidays.csv"
+HOLIDAY_FILE = PROJECT_ROOT / "config" / "market_calendar" / "market_calendar_idx_2023_2027.csv"
 
 TABLES = {
     "emiten": {"key": ["ticker"], "required": ["ticker", "company_name", "sector"]},
@@ -180,20 +180,42 @@ def load_bronze(spark, table_name):
 
 
 def load_holiday_dates(spark):
-    """Optional CSV: data/reference/bei_holidays.csv, column: date (YYYY-MM-DD)."""
+    """Load BEI holidays from the market calendar CSV."""
+
     if not HOLIDAY_FILE.exists():
         LOGGER.warning(
             "BEI holiday calendar missing (%s). Weekend checks are active, "
-            "but national and special BEI holidays cannot yet be validated.", HOLIDAY_FILE
+            "but national and special BEI holidays cannot yet be validated.",
+            HOLIDAY_FILE
         )
         return None
-    holidays = (spark.read.option("header", True).option("inferSchema", False)
-                .csv(str(HOLIDAY_FILE)))
-    if "date" not in holidays.columns:
-        raise ValueError("BEI holiday CSV must contain a 'date' column")
-    return (holidays.select(F.to_date("date", "yyyy-MM-dd").alias("_holiday_date"))
-            .filter(F.col("_holiday_date").isNotNull()).distinct())
 
+    holidays = (
+        spark.read
+        .option("header", True)
+        .option("inferSchema", False)
+        .csv(str(HOLIDAY_FILE))
+    )
+
+    required_columns = {"date", "is_trading_day"}
+    missing = required_columns - set(holidays.columns)
+
+    if missing:
+        raise ValueError(
+            f"BEI holiday CSV missing columns: {sorted(missing)}"
+        )
+
+    return (
+        holidays
+        .filter(
+            F.lower(F.trim(F.col("is_trading_day"))) == "false"
+        )
+        .select(
+            F.to_date("date", "yyyy-MM-dd").alias("_holiday_date")
+        )
+        .filter(F.col("_holiday_date").isNotNull())
+        .distinct()
+    )
 
 def market_closed_condition(date_column, holiday_dates):
     weekend = F.dayofweek(F.to_date(F.col(date_column))).isin(1, 7)
