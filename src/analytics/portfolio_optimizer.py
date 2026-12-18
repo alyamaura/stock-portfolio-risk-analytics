@@ -51,7 +51,7 @@ def load_optimizer_inputs(
             placeholders = ", ".join(f"'{t}'" for t in clean_tickers)
             df_risk = con.execute(
                 f"""
-                SELECT kode, return_rata2_tahunan / 100.0 AS mu_annual
+                SELECT kode, return_tahunan / 100.0 AS mu_annual
                 FROM gold_risiko_saham
                 WHERE kode IN ({placeholders})
                 ORDER BY kode
@@ -60,7 +60,7 @@ def load_optimizer_inputs(
         else:
             df_risk = con.execute(
                 """
-                SELECT kode, return_rata2_tahunan / 100.0 AS mu_annual
+                SELECT kode, return_tahunan / 100.0 AS mu_annual
                 FROM gold_risiko_saham
                 ORDER BY kode
                 """
@@ -77,7 +77,7 @@ def load_optimizer_inputs(
         placeholders = ", ".join(f"'{t}'" for t in selected_tickers)
         cov_rows = con.execute(
             f"""
-            SELECT kode_a, kode_b, kov
+            SELECT kode_a, kode_b, kovarians_harian
             FROM gold_kovarians
             WHERE kode_a IN ({placeholders})
               AND kode_b IN ({placeholders})

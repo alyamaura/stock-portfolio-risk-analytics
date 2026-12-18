@@ -64,13 +64,14 @@ def _execute_query(
     )
     query = sql_template.format(source=source_expr)
     try:
-        cursor = con.execute(query, params or [])
         if as_arrow:
-            if hasattr(cursor, 'to_arrow_table'):
-                return cursor.to_arrow_table()
-            if hasattr(cursor, 'fetch_arrow_table'):
-                return cursor.fetch_arrow_table()
-            return cursor.arrow()
+            rel = con.sql(query, params=params) if params else con.sql(query)
+            if hasattr(rel, 'to_arrow_table'):
+                return rel.to_arrow_table()
+            if hasattr(rel, 'fetch_arrow_table'):
+                return rel.fetch_arrow_table()
+            return rel.arrow()
+        cursor = con.execute(query, params or [])
         cols = [desc[0] for desc in cursor.description]
         return [dict(zip(cols, row)) for row in cursor.fetchall()]
     finally:

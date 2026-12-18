@@ -110,7 +110,7 @@ def build_returns(harga, indeks):
             "drawdown",
             F.when(
                 F.col("_running_peak") > 0,
-                (F.col("close") / F.col("_running_peak") - 1.0) * 100.0,
+                F.col("close") / F.col("_running_peak") - 1.0,
             ).otherwise(0.0),
         )
         .withColumn("nilai", F.col("close") * F.col("volume").cast("double"))
@@ -119,8 +119,9 @@ def build_returns(harga, indeks):
 
     codes = [r["index_code"] for r in indeks.select("index_code").distinct().collect()]
     if len(codes) > 1:
+        code_map = {str(c).upper(): c for c in codes}
         ihsg_code = next(
-            (c for c in codes if str(c).upper() in {"IHSG", "IDX", "COMPOSITE", "SYNTH-COMP"}),
+            (code_map[k] for k in ("IHSG", "IDX", "COMPOSITE", "SYNTH-COMP") if k in code_map),
             None,
         )
         if ihsg_code is None:
@@ -236,7 +237,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
             "close",
             "volume",
             "nilai",
-            F.coalesce(F.col("daily_return") * 100.0, F.lit(0.0)).alias("return_harian"),
+            F.coalesce(F.col("daily_return"), F.lit(0.0)).alias("return_harian"),
             "ma20",
             "ma50",
             "volatilitas_20d",
@@ -249,7 +250,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
     )
     gold_kinerja = round_columns(gold_kinerja, {
         "open": 2, "high": 2, "low": 2, "close": 2, "nilai": 2,
-        "return_harian": 4, "ma20": 2, "ma50": 2, "volatilitas_20d": 4, "drawdown": 4,
+        "return_harian": 6, "ma20": 2, "ma50": 2, "volatilitas_20d": 4, "drawdown": 6,
     })
     gold_kinerja = materialize_parquet(gold_kinerja, "_staging_gold_kinerja", spark, "gold_kinerja_saham", gold_dir)
 
@@ -268,7 +269,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
     # ------------------------------------------------------------------
     stock_mdd = (
         stock_returns.groupBy("ticker")
-        .agg(F.abs(F.min("drawdown")).alias("max_drawdown"))
+        .agg((F.abs(F.min("drawdown")) * 100.0).alias("max_drawdown"))
     )
 
     stock_stats = (
@@ -392,12 +393,12 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
     # Alias terstruktur sesuai permintaan R3 (`gold_risiko_saham`)
     gold_risiko_saham = gold_emiten.select(
         F.col("ticker").alias("kode"),
-        "company_name",
+        F.col("company_name").alias("nama"),
         F.col("sector").alias("sektor"),
         "harga_terakhir",
         "return_1d_persen",
         "return_total_persen",
-        "return_rata2_tahunan",
+        F.col("return_rata2_tahunan").alias("return_tahunan"),
         "volatilitas_tahunan",
         "var_95_harian",
         "cvar_95_harian",
@@ -468,7 +469,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
         F.col("ticker_b").alias("kode_b"),
         F.col("sector_a").alias("sektor_a"),
         F.col("sector_b").alias("sektor_b"),
-        F.col("kovarians_harian").alias("kov"),
+        "kovarians_harian",
         "korelasi_pearson",
         "_computed_at",
     )
@@ -775,7 +776,9 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
             risk_components.select(
                 F.col("id_investor").alias("investor_id"),
                 "volatilitas_tahunan", "sharpe_ratio",
-                "var_95_harian", "max_drawdown", "regime_adjusted_risk_score",
+                "var_95_harian", "max_drawdown",
+                F.col("_hhi").alias("hhi"),
+                "regime_adjusted_risk_score",
             ),
             "investor_id", "left",
         )
@@ -790,7 +793,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
             "unrealized_pnl": 0.0, "return_persen": 0.0, "jumlah_emiten": 0,
             "var_95_harian": 0.0, "cvar_95_harian": 0.0,
             "volatilitas_tahunan": 0.0, "sharpe_ratio": 0.0,
-            "max_drawdown": 0.0, "regime_adjusted_risk_score": 0.0,
+            "max_drawdown": 0.0, "hhi": 0.0, "regime_adjusted_risk_score": 0.0,
         })
         .withColumn("_computed_at", computed_col)
     )
@@ -798,7 +801,7 @@ def build_gold_tables(spark: SparkSession, silver_dir=SILVER_DIR, gold_dir=GOLD_
         "total_nilai_portofolio": 2, "total_modal_investasi": 2,
         "unrealized_pnl": 2, "return_persen": 4, "var_95_harian": 4,
         "cvar_95_harian": 4, "volatilitas_tahunan": 4,
-        "sharpe_ratio": 4, "max_drawdown": 4,
+        "sharpe_ratio": 4, "max_drawdown": 4, "hhi": 4,
     })
 
     # ------------------------------------------------------------------
@@ -993,9 +996,9 @@ def run_gold_transformation(silver_dir: Path = SILVER_DIR, gold_dir: Path = GOLD
         SparkSession.builder
         .appName(SPARK_CONFIG["app_name"] + "-Gold")
         .master(SPARK_CONFIG["master"])
-        .config("spark.driver.memory", "3g")
-        .config("spark.executor.memory", "3g")
-        .config("spark.driver.maxResultSize", "1g")
+        .config("spark.driver.memory", os.getenv("SPARK_DRIVER_MEMORY", "2g"))
+        .config("spark.executor.memory", os.getenv("SPARK_EXECUTOR_MEMORY", "2g"))
+        .config("spark.driver.maxResultSize", os.getenv("SPARK_DRIVER_MAX_RESULT_SIZE", "512m"))
         .config("spark.sql.shuffle.partitions", "32")
         .config("spark.default.parallelism", "4")
         .config(

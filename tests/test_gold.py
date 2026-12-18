@@ -46,7 +46,8 @@ def sample_gold_env(tmp_path: Path):
         gold_dir / "gold_risiko_saham",
         pa.table({
             "kode": ["ASII", "BBCA", "TLKM"],
-            "return_rata2_tahunan": [11.9, 14.2, 8.5],
+            "nama": ["Astra International Tbk", "Bank Central Asia Tbk", "Telkom Indonesia Tbk"],
+            "return_tahunan": [11.9, 14.2, 8.5],
             "volatilitas_tahunan": [24.0, 18.0, 21.0],
             "sharpe_ratio": [0.65, 0.85, 0.42],
         }),
@@ -69,7 +70,7 @@ def sample_gold_env(tmp_path: Path):
         pa.table({
             "kode_a": [r[0] for r in cov_pairs],
             "kode_b": [r[1] for r in cov_pairs],
-            "kov": [r[5] for r in cov_pairs],
+            "kovarians_harian": [r[5] for r in cov_pairs],
         }),
     )
 
@@ -90,6 +91,7 @@ def sample_gold_env(tmp_path: Path):
             "volatilitas_tahunan": [24.5, 16.8, 31.2],
             "sharpe_ratio": [0.95, 1.32, 1.48],
             "max_drawdown": [8.1, 4.9, 11.4],
+            "hhi": [0.55, 0.30, 0.40],
             "regime_adjusted_risk_score": [54.2, 26.8, 63.5],
             "_computed_at": [now, now, now],
         }),
@@ -447,7 +449,7 @@ def test_pyspark_native_rc_ptrs_cube_benchmark_and_metadata():
         # 5. Uji build_gold_metadata
         meta_df = gp.build_gold_metadata(
             spark,
-            [("gold_portfolio_summary", 2, 16, "Ringkasan portofolio")],
+            [("gold_portfolio_summary", 2, 17, "Ringkasan portofolio")],
             now,
         )
         assert meta_df.count() == 1
@@ -532,8 +534,27 @@ def test_cube_gid7_equals_silver_total_and_helpers():
             [("IHSG", "2026-12-10", 7200.0), ("IHSG", "2026-12-11", 7272.0)],
             ["index_code", "date", "close_value"],
         )
-        ihsg_out = gp.build_ihsg_harian(ihsg_df, now).collect()
+        ihsg_out = gp.build_ihsg_harian(ihsg_df, now).orderBy("tanggal").collect()
         assert len(ihsg_out) == 2
+        assert "close_ihsg" in ihsg_out[0].asDict() and "return_ihsg" in ihsg_out[0].asDict()
+        assert np.isclose(float(ihsg_out[0]["close_ihsg"]), 7200.0, atol=1e-6)
+        assert np.isclose(float(ihsg_out[1]["return_ihsg"]), 0.01, atol=1e-6)
+
+        synth_df = spark.createDataFrame(
+            [
+                ("SYNTH-COMP", "2026-12-10", 4000.0),
+                ("SYNTH-COMP", "2026-12-11", 4040.0),
+                ("SYNTH-SEC-01", "2026-12-10", 1000.0),
+                ("SYNTH-SEC-01", "2026-12-11", 990.0),
+            ],
+            ["index_code", "date", "close_value"],
+        )
+        synth_rows = gp.build_ihsg_harian(synth_df, now).collect()
+        assert {r["kode_indeks"] for r in synth_rows} == {"IHSG", "SYNTH-SEC-01"}
+        ihsg_mapped = sorted([r for r in synth_rows if r["kode_indeks"] == "IHSG"], key=lambda r: r["tanggal"])
+        assert np.isclose(float(ihsg_mapped[1]["return_ihsg"]), 0.01, atol=1e-6)
+        sec_mapped = sorted([r for r in synth_rows if r["kode_indeks"] == "SYNTH-SEC-01"], key=lambda r: r["tanggal"])
+        assert np.isclose(float(sec_mapped[1]["return_ihsg"]), -0.01, atol=1e-6)
 
         act_out = gp.build_aktivitas_order(tx_df, inv_df, now).collect()
         assert len(act_out) >= 1
