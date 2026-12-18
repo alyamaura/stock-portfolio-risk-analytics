@@ -1,7 +1,42 @@
 
+<<<<<<< HEAD
 # Python cache
+=======
+# Python
+>>>>>>> origin/feature/streamlit-app
 __pycache__/
 *.py[cod]
+*.pyo
+
+# Virtual Environment
+.venv/
+venv/
+env/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE
+.vscode/
+.idea/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.tmp
 
 # Generated datasets and pipeline outputs
 data/landing/generated/
@@ -27,3 +62,4 @@ dist/
 *.duckdb*
 .coverage
 htmlcov/
+auth.db
