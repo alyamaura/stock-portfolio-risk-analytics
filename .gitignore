@@ -1,9 +1,4 @@
-
-<<<<<<< HEAD
-# Python cache
-=======
-# Python
->>>>>>> origin/feature/streamlit-app
+﻿# Python cache
 __pycache__/
 *.py[cod]
 *.pyo
@@ -61,14 +56,7 @@ output/
 gold_error.log
 gold_run.log
 
-# Environment
-.env
-.venv/
-venv/
-
-# DuckDB distribution & PyTest coverage
+# DuckDB distribution & local auth DB
 dist/
 *.duckdb*
-.coverage
-htmlcov/
 auth.db
