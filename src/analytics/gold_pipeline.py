@@ -271,26 +271,36 @@ def build_cube_transaksi(
 
 def build_ihsg_harian(indeks: DataFrame, computed_at: datetime) -> DataFrame:
     """[K2] Deret indeks IHSG harian & bulanan di Gold untuk KPI selisih vs IHSG."""
+    has_ihsg = any(
+        str(r["index_code"]).upper() == "IHSG"
+        for r in indeks.select("index_code").distinct().collect()
+    )
+    kode_expr = (
+        F.when(F.upper(F.col("index_code")) == "SYNTH-COMP", F.lit("IHSG"))
+        .otherwise(F.col("index_code"))
+        if not has_ihsg
+        else F.col("index_code")
+    )
     w_idx = Window.partitionBy("kode_indeks").orderBy("tanggal")
     return (
         indeks.select(
             F.col("date").alias("tanggal"),
             F.date_format(F.col("date"), "yyyy-MM").alias("bulan"),
-            F.col("index_code").alias("kode_indeks"),
-            F.col("close_value").cast("double").alias("close_value"),
+            kode_expr.alias("kode_indeks"),
+            F.col("close_value").cast("double").alias("close_ihsg"),
         )
-        .withColumn("_prev", F.lag("close_value").over(w_idx))
+        .withColumn("_prev", F.lag("close_ihsg").over(w_idx))
         .withColumn(
-            "return_harian",
+            "return_ihsg",
             F.round(
                 F.when(
                     F.col("_prev").isNotNull() & (F.col("_prev") != 0),
-                    (F.col("close_value") / F.col("_prev") - 1.0) * 100.0,
+                    F.col("close_ihsg") / F.col("_prev") - 1.0,
                 ).otherwise(0.0),
-                4,
+                6,
             ),
         )
-        .withColumn("close_value", F.round(F.col("close_value"), 2))
+        .withColumn("close_ihsg", F.round(F.col("close_ihsg"), 2))
         .withColumn("_computed_at", F.lit(computed_at).cast("timestamp"))
         .drop("_prev")
         .orderBy("tanggal")
@@ -440,7 +450,7 @@ def build_intraday_and_streaming(
         StructField("_computed_at", TimestampType(), False),
     ])
 
-    if not intraday_path.exists() or not any(intraday_path.glob("*.parquet")):
+    if not intraday_path.exists() or not any(intraday_path.rglob("*.parquet")):
         empty_bar = spark.createDataFrame([], schema=bar_schema)
         default_log = spark.createDataFrame(
             [(0, 0, 0, None, None, "NO_INTRADAY_SOURCE", computed_at)],
@@ -513,13 +523,32 @@ def build_data_quality(
 ) -> DataFrame:
     """[R1.2 / Halaman Pipeline & Kualitas Data] Ringkasan metrik validitas Silver & Gold."""
     rows = []
-    for layer_name, base_dir in (("silver", Path(silver_dir)), ("gold", Path(gold_dir))):
+    silver_root = Path(silver_dir)
+    rejected_counts: dict[str, int] = {}
+    rejected_root = silver_root / "_rejected"
+    if rejected_root.exists():
+        for rsub in sorted(rejected_root.iterdir()):
+            if rsub.is_dir() and any(rsub.rglob("*.parquet")):
+                try:
+                    rcnt = int(spark.read.parquet(str(rsub)).count())
+                except Exception:
+                    rcnt = 0
+                target_name = rsub.name if rsub.name.startswith("silver_") else f"silver_{rsub.name}"
+                rejected_counts[target_name] = rejected_counts.get(target_name, 0) + rcnt
+                if rsub.name != target_name:
+                    rejected_counts[rsub.name] = rejected_counts.get(rsub.name, 0) + rcnt
+
+    for layer_name, base_dir in (("silver", silver_root), ("gold", Path(gold_dir))):
         if not base_dir.exists():
             continue
         for sub in sorted(base_dir.iterdir()):
-            if sub.is_dir() and not sub.name.startswith("_") and any(sub.glob("*.parquet")):
+            if sub.is_dir() and not sub.name.startswith("_") and any(sub.rglob("*.parquet")):
                 cnt = int(spark.read.parquet(str(sub)).count())
-                rows.append((layer_name, sub.name, cnt, 0, 0, 100.0, "PASS", computed_at))
+                rej = rejected_counts.get(sub.name, 0) if layer_name == "silver" else 0
+                denom = cnt + rej
+                pct_valid = round((cnt / denom) * 100.0, 2) if denom > 0 else 100.0
+                status_qa = "PASS" if rej == 0 else ("WARN" if pct_valid >= 95.0 else "FAIL")
+                rows.append((layer_name, sub.name, cnt, rej, 0, pct_valid, status_qa, computed_at))
 
     schema = (
         "layer STRING, table_name STRING, total_baris BIGINT, rejected_baris BIGINT, "
@@ -545,7 +574,7 @@ def build_hki_benchmark(
     ).withColumn(
         "_is_mismatch",
         F.when(
-            (F.lower(F.col("risk_profile")) == "konservatif")
+            (F.lower(F.col("risk_profile")).isin("konservatif", "conservative"))
             & (F.col("regime_adjusted_risk_score") >= 50.0),
             F.lit(1),
         ).otherwise(F.lit(0)),
@@ -712,7 +741,7 @@ def run_supplementary_gold_analytics(
     meta_stats: list[tuple[str, int, int, str]] = []
     for t_name, desc in descriptions.items():
         t_path = gold_dir / t_name
-        if t_path.exists() and any(t_path.glob("*.parquet")):
+        if t_path.exists() and any(t_path.rglob("*.parquet")):
             t_df = spark.read.parquet(str(t_path))
             meta_stats.append((t_name, t_df.count(), len(t_df.columns), desc))
 
