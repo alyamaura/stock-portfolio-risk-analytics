@@ -95,12 +95,12 @@ Berdasarkan eksekusi pipeline analitik pada dataset *Silver Fixture* (`30` inves
 
 | Profil / Kasus Uji | $\text{VaR}_{95\%}$ Harian | $\text{CVaR}_{95\%}$ Harian | Skor **RC-PTRS** | Keunggulan Deteksi RC-PTRS |
 | :--- | :---: | :---: | :---: | :--- |
-| **Rata-rata Nasional ($N=30$)** | `1.7934%` | — | `23.60` | Memberikan *baseline* terkalibrasi di zona *Defensif-Moderat* pada agregasi nasional (`gold_rollup_wilayah`). |
-| **Investor `INV-0003` (Peringkat 1 Risiko)** | `2.4313%` | `3.2357%` | `31.24` | Terdeteksi memiliki kombinasi kerugian ekor tertinggi dan konsentrasi emiten tinggi meskipun berprofil *Konservatif* (*profile mismatch alert*). |
-| **Investor `INV-0024` vs `INV-0025`** | `1.7330%` vs `1.7466%` | `3.0311%` vs `2.9706%` | `28.06` vs `27.33` | Meski $\text{VaR}_{95\%}$ `INV-0024` lebih rendah, RC-PTRS menempatkannya lebih tinggi karena $\text{CVaR}_{95\%}$ (kerugian ekstrem) dan konsentrasi asetnya lebih besar. |
+| **Rata-rata Nasional ($N=20{,}000$)** | `1.4975%` | `1.8852%` | `15.83` | Memberikan *baseline* terkalibrasi pada dataset penuh (`Aggressive`: `15.83`, `Conservative`: `15.92`, `Moderate`: `15.77`). |
+| **Investor `INV0010176` (Peringkat 1 `Conservative`)** | `3.6526%` | `4.5425%` | `47.26` | Skor tertinggi di profil `Conservative` (`HHI = 0.7099`, mendekati ambang *mismatch* `50.0`). |
+| **Investor `INV0005787` (Peringkat 2 `Conservative`)** | `3.5599%` | `4.4845%` | `47.11` | Kombinasi kerugian ekor dan konsentrasi tinggi (`HHI = 0.6984`); pada ambang `50.0`, `jumlah_profile_mismatch = 0` di $N=20{,}000$. |
 
 ### Nilai Kebaruan (*Novelty*) untuk Pendaftaran HKI
 
 1. **Integrasi Tiga Dimensi Risiko dalam Satu Indeks:** Menggabungkan *expected shortfall* ($\text{CVaR}$), konsentrasi portofolio ($\text{HHI}$), dan dinamika rezim korelasi-volatilitas secara simultan.
-2. **Deteksi Dini *Risk Profile Mismatch*:** Mampu mengidentifikasi investor berlabel profil *Konservatif* yang secara aktual memegang portofolio berisiko tinggi (seperti kasus `INV-0003` pada hasil eksekusi pipeline).
+2. **Deteksi Dini *Risk Profile Mismatch*:** Mampu mengidentifikasi investor berlabel profil `Conservative` / `Konservatif` dengan portofolio berisiko tinggi (pada dataset $N=20{,}000$, skor tertinggi `Conservative` adalah `INV0010176` dengan RC-PTRS `47.26`).
 3. **Komputasi Terdistribusi & Ringan:** Dirancang agar berjalan secara vektorisasi pada PySpark maupun DuckDB/NumPy dengan kompleksitas $\mathcal{O}(N^2)$ per portofolio.

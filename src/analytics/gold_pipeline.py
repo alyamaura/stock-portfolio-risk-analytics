@@ -555,7 +555,7 @@ def build_hki_benchmark(
     ).withColumn(
         "_is_mismatch",
         F.when(
-            (F.lower(F.col("risk_profile")) == "konservatif")
+            (F.lower(F.col("risk_profile")).isin("konservatif", "conservative"))
             & (F.col("regime_adjusted_risk_score") >= 50.0),
             F.lit(1),
         ).otherwise(F.lit(0)),
