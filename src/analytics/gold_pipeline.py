@@ -523,13 +523,32 @@ def build_data_quality(
 ) -> DataFrame:
     """[R1.2 / Halaman Pipeline & Kualitas Data] Ringkasan metrik validitas Silver & Gold."""
     rows = []
-    for layer_name, base_dir in (("silver", Path(silver_dir)), ("gold", Path(gold_dir))):
+    silver_root = Path(silver_dir)
+    rejected_counts: dict[str, int] = {}
+    rejected_root = silver_root / "_rejected"
+    if rejected_root.exists():
+        for rsub in sorted(rejected_root.iterdir()):
+            if rsub.is_dir() and any(rsub.rglob("*.parquet")):
+                try:
+                    rcnt = int(spark.read.parquet(str(rsub)).count())
+                except Exception:
+                    rcnt = 0
+                target_name = rsub.name if rsub.name.startswith("silver_") else f"silver_{rsub.name}"
+                rejected_counts[target_name] = rejected_counts.get(target_name, 0) + rcnt
+                if rsub.name != target_name:
+                    rejected_counts[rsub.name] = rejected_counts.get(rsub.name, 0) + rcnt
+
+    for layer_name, base_dir in (("silver", silver_root), ("gold", Path(gold_dir))):
         if not base_dir.exists():
             continue
         for sub in sorted(base_dir.iterdir()):
             if sub.is_dir() and not sub.name.startswith("_") and any(sub.rglob("*.parquet")):
                 cnt = int(spark.read.parquet(str(sub)).count())
-                rows.append((layer_name, sub.name, cnt, 0, 0, 100.0, "PASS", computed_at))
+                rej = rejected_counts.get(sub.name, 0) if layer_name == "silver" else 0
+                denom = cnt + rej
+                pct_valid = round((cnt / denom) * 100.0, 2) if denom > 0 else 100.0
+                status_qa = "PASS" if rej == 0 else ("WARN" if pct_valid >= 95.0 else "FAIL")
+                rows.append((layer_name, sub.name, cnt, rej, 0, pct_valid, status_qa, computed_at))
 
     schema = (
         "layer STRING, table_name STRING, total_baris BIGINT, rejected_baris BIGINT, "

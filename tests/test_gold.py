@@ -686,6 +686,13 @@ def test_intraday_bar_and_data_quality_builders(tmp_path):
         bar_df.write.mode("overwrite").parquet(str(gold_dir / "gold_intraday_bar"))
         dq_df = gp.build_data_quality(spark, silver_dir, gold_dir, now)
         dq_rows = dq_df.collect()
+        rej_dir = silver_dir / "_rejected" / "harga_intraday"
+        rej_dir.mkdir(parents=True, exist_ok=True)
+        spark.createDataFrame([("BAD-ROW",)], ["raw"]).write.mode("overwrite").parquet(str(rej_dir))
+        dq_rej = {r["table_name"]: r for r in gp.build_data_quality(spark, silver_dir, gold_dir, now).collect()}
+        assert dq_rej["silver_harga_intraday"]["rejected_baris"] == 1
+        assert dq_rej["silver_harga_intraday"]["status_qa"] == "FAIL"
+        assert dq_rej["silver_harga_intraday"]["persen_valid"] == 66.67
         assert len(dq_rows) == 2
         assert all(r["status_qa"] == "PASS" for r in dq_rows)
     finally:
