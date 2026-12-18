@@ -1,0 +1,102 @@
+{
+    "audit_name": "Silver Rejected Records Audit",
+    "developer": "data-engineering",
+    "executed_at": "2026-12-18T18:19:35.923516+00:00",
+    "status": "SUCCESS",
+    "tables": {
+        "emiten": {
+            "rejected_rows": 0,
+            "reason_breakdown": []
+        },
+        "investor": {
+            "rejected_rows": 0,
+            "reason_breakdown": []
+        },
+        "indeks_harian": {
+            "rejected_rows": 852,
+            "reason_breakdown": [
+                {
+                    "reason": "Market closed date",
+                    "count": 852
+                }
+            ]
+        },
+        "harga_harian": {
+            "rejected_rows": 8520,
+            "reason_breakdown": [
+                {
+                    "reason": "Market closed date",
+                    "count": 8520
+                }
+            ]
+        },
+        "harga_intraday": {
+            "rejected_rows": 37303,
+            "reason_breakdown": [
+                {
+                    "reason": "Market closed timestamp",
+                    "count": 34764
+                },
+                {
+                    "reason": "Invalid intraday price",
+                    "count": 1164
+                },
+                {
+                    "reason": "Unregistered ticker",
+                    "count": 1161
+                },
+                {
+                    "reason": "Market closed timestamp; Unregistered ticker",
+                    "count": 89
+                },
+                {
+                    "reason": "Invalid intraday price; Market closed timestamp",
+                    "count": 86
+                },
+                {
+                    "reason": "Duplicate primary key",
+                    "count": 39
+                }
+            ]
+        },
+        "transaksi": {
+            "rejected_rows": 95045,
+            "reason_breakdown": [
+                {
+                    "reason": "Market closed transaction",
+                    "count": 95045
+                }
+            ]
+        },
+        "dividen": {
+            "rejected_rows": 3,
+            "reason_breakdown": [
+                {
+                    "reason": "Unregistered ticker",
+                    "count": 2
+                },
+                {
+                    "reason": "Invalid dividend per share",
+                    "count": 1
+                }
+            ]
+        }
+    },
+    "transaction_calendar_audit": {
+        "unique_rejected_dates": 50,
+        "matched_closed_dates": 50,
+        "unmatched_or_trading_dates": 0,
+        "unmatched_dates": [],
+        "status": "PASS"
+    },
+    "calendar_sample_check": {
+        "date": "2025-09-05",
+        "expected_is_trading_day": "false",
+        "actual": {
+            "date": "2025-09-05",
+            "is_trading_day": "false",
+            "reason": "Maulid Nabi Muhammad SAW"
+        },
+        "status": "PASS"
+    }
+}
